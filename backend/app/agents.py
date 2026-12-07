@@ -2,20 +2,25 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import delete, select
 from typing import Annotated, Literal
 
 from .config import ROOT
 from .database import now
 from .lifecycle import sessions
-from .models import ALEX_ID, Agent, AgentKnowledge, Call, KnowledgeSource
+from .models import (ALEX_ID, Agent, AgentKnowledge, AgentTool, AvailabilityException, AvailabilityRule, Call,
+                     KnowledgeSource, SchedulingSettings)
 from .security import check_origin, dashboard_required, service_required
 
 router = APIRouter(prefix="/api/agents", dependencies=[Depends(dashboard_required)])
 internal = APIRouter(prefix="/api/internal/calls", dependencies=[Depends(service_required)])
 VOICE_ROOT = ROOT.parent / "voice-agent" / "models"
 ShortName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+ToolName = Literal["check_availability", "propose_appointment", "confirm_appointment", "capture_lead"]
+SCHEDULING_TOOLS = {"check_availability", "propose_appointment", "confirm_appointment"}
+# A tool may only be enabled together with the tools it depends on.
+TOOL_REQUIRES = {"propose_appointment": "check_availability", "confirm_appointment": "propose_appointment"}
 
 
 class AgentInput(BaseModel):
@@ -32,6 +37,16 @@ class AgentInput(BaseModel):
     max_duration_seconds: int = Field(default=900, ge=30, le=7200)
     active: bool = True
     knowledge_ids: list[UUID] = Field(default_factory=list, max_length=50)
+    tools: list[ToolName] = Field(default_factory=list, max_length=4)
+
+    @field_validator("tools")
+    @classmethod
+    def tool_dependencies(cls, value):
+        chosen = set(value)
+        for tool, required in TOOL_REQUIRES.items():
+            if tool in chosen and required not in chosen:
+                raise ValueError(f"{tool.replace('_', ' ')} requires {required.replace('_', ' ')}.")
+        return sorted(chosen)
 
 
 class AgentResult(AgentInput):
@@ -51,9 +66,14 @@ async def associations(db, agent_id):
     return list(await db.scalars(select(AgentKnowledge.source_id).where(AgentKnowledge.agent_id == agent_id)))
 
 
-def serialize_agent(agent, ids):
+async def enabled_tools(db, agent_id):
+    return sorted(await db.scalars(select(AgentTool.tool).where(AgentTool.agent_id == agent_id)))
+
+
+def serialize_agent(agent, ids, tools=()):
     values = AgentInput.model_validate(agent).model_dump()
     values["knowledge_ids"] = ids
+    values["tools"] = sorted(tools)
     return AgentResult(**values, id=agent.id, created_at=agent.created_at, updated_at=agent.updated_at,
                        archived_at=agent.archived_at, is_default=agent.id == ALEX_ID)
 
@@ -74,13 +94,17 @@ async def save(db, agent, payload):
         raise HTTPException(422, "One or more knowledge sources are unavailable.")
     if agent.id == ALEX_ID and not payload.active:
         raise HTTPException(409, "The default agent must stay active.")
-    for key, value in payload.model_dump(exclude={"knowledge_ids"}).items():
+    for key, value in payload.model_dump(exclude={"knowledge_ids", "tools"}).items():
         setattr(agent, key, value)
     agent.updated_at = now()
     await db.flush()
     await db.execute(delete(AgentKnowledge).where(AgentKnowledge.agent_id == agent.id))
     db.add_all([AgentKnowledge(agent_id=agent.id, source_id=source_id) for source_id in ids])
-    return serialize_agent(agent, sorted(ids))
+    await db.execute(delete(AgentTool).where(AgentTool.agent_id == agent.id))
+    db.add_all([AgentTool(agent_id=agent.id, tool=tool) for tool in payload.tools])
+    if SCHEDULING_TOOLS & set(payload.tools) and await db.get(SchedulingSettings, agent.id) is None:
+        db.add(SchedulingSettings(agent_id=agent.id))  # UTC with no working hours until configured
+    return serialize_agent(agent, sorted(ids), payload.tools)
 
 
 @router.get("/voices")
@@ -92,10 +116,12 @@ def voice_options() -> list[str]:
 async def list_agents(request: Request) -> list[AgentResult]:
     async with sessions(request)() as db:
         agents = (await db.scalars(select(Agent).order_by(Agent.archived_at.is_not(None), Agent.name, Agent.id))).all()
-        links = {}
+        links, tools = {}, {}
         for item in await db.scalars(select(AgentKnowledge)):
             links.setdefault(item.agent_id, []).append(item.source_id)
-        return [serialize_agent(agent, links.get(agent.id, [])) for agent in agents]
+        for item in await db.scalars(select(AgentTool)):
+            tools.setdefault(item.agent_id, []).append(item.tool)
+        return [serialize_agent(agent, links.get(agent.id, []), tools.get(agent.id, [])) for agent in agents]
 
 
 @router.post("", status_code=201)
@@ -111,7 +137,8 @@ async def create(request: Request, payload: AgentInput) -> AgentResult:
 @router.get("/{agent_id}")
 async def detail(request: Request, agent_id: UUID) -> AgentResult:
     async with sessions(request)() as db:
-        return serialize_agent(await get_agent(db, agent_id), await associations(db, agent_id))
+        return serialize_agent(await get_agent(db, agent_id), await associations(db, agent_id),
+                               await enabled_tools(db, agent_id))
 
 
 @router.put("/{agent_id}")
@@ -129,12 +156,33 @@ async def duplicate(request: Request, agent_id: UUID) -> AgentResult:
     check_origin(request)
     async with sessions(request).begin() as db:
         agent = await get_agent(db, agent_id, lock=True)
-        values = serialize_agent(agent, await associations(db, agent_id)).model_dump(include=set(AgentInput.model_fields))
+        values = serialize_agent(agent, await associations(db, agent_id), await enabled_tools(db, agent_id)).model_dump(
+            include=set(AgentInput.model_fields))
         payload = AgentInput(**(values | {"name": agent.name[:73] + " (copy)", "active": False}))
         clone = Agent(id=uuid4())
         db.add(clone)
         with db.no_autoflush:
-            return await save(db, clone, payload)
+            result = await save(db, clone, payload)
+        await copy_schedule(db, agent_id, clone.id)
+        return result
+
+
+async def copy_schedule(db, source_id, target_id):
+    settings = await db.get(SchedulingSettings, source_id)
+    if settings is None:
+        return
+    existing = await db.get(SchedulingSettings, target_id)
+    if existing is not None:
+        await db.delete(existing)
+        await db.flush()
+    db.add(SchedulingSettings(agent_id=target_id, timezone=settings.timezone, duration_minutes=settings.duration_minutes,
+                              min_notice_minutes=settings.min_notice_minutes, horizon_days=settings.horizon_days,
+                              pending_ttl_seconds=settings.pending_ttl_seconds))
+    for rule in await db.scalars(select(AvailabilityRule).where(AvailabilityRule.agent_id == source_id)):
+        db.add(AvailabilityRule(agent_id=target_id, weekday=rule.weekday, start_time=rule.start_time, end_time=rule.end_time))
+    for item in await db.scalars(select(AvailabilityException).where(AvailabilityException.agent_id == source_id)):
+        db.add(AvailabilityException(agent_id=target_id, day=item.day, kind=item.kind, start_time=item.start_time,
+                                     end_time=item.end_time, note=item.note))
 
 
 @router.post("/{agent_id}/archive")
@@ -147,19 +195,24 @@ async def archive(request: Request, agent_id: UUID) -> AgentResult:
         agent.archived_at = agent.archived_at or now()
         agent.active = False
         agent.updated_at = now()
-        return serialize_agent(agent, await associations(db, agent_id))
+        return serialize_agent(agent, await associations(db, agent_id), await enabled_tools(db, agent_id))
 
 
 async def snapshot(db, agent_id, *, testing=False):
     agent = await db.get(Agent, agent_id, with_for_update={"read": True})
     if not agent or agent.archived_at or (not agent.active and not testing):
         raise HTTPException(404, "This agent is unavailable.")
-    config = AgentInput.model_validate(agent).model_dump(exclude={"knowledge_ids", "active"})
+    config = AgentInput.model_validate(agent).model_dump(exclude={"knowledge_ids", "active", "tools"})
     sources = await db.execute(select(KnowledgeSource.id, KnowledgeSource.revision).join(
         AgentKnowledge, AgentKnowledge.source_id == KnowledgeSource.id
     ).where(AgentKnowledge.agent_id == agent.id))
     config["knowledge"] = {str(source_id): revision for source_id, revision in sources}
     config["agent_id"] = str(agent.id)
+    # Tool permissions are frozen per call. Availability itself is evaluated live when a tool runs.
+    config["tools"] = await enabled_tools(db, agent.id)
+    settings = await db.get(SchedulingSettings, agent.id) if SCHEDULING_TOOLS & set(config["tools"]) else None
+    config["scheduling"] = {"timezone": settings.timezone, "duration_minutes": settings.duration_minutes,
+                            "pending_ttl_seconds": settings.pending_ttl_seconds} if settings else None
     return config
 
 

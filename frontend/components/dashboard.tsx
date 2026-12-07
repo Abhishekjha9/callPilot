@@ -4,11 +4,13 @@ import Link from "next/link";
 import { useParams, usePathname } from "next/navigation";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { API, api, duration, formatDate, label, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
+import { ToolActivityPanel } from "./appointment-studio";
 
 const links = [
   ["/dashboard", "Overview"], ["/dashboard/calls", "Calls"],
   ["/dashboard/analytics", "Analytics"], ["/dashboard/agents", "Agents"],
-  ["/dashboard/knowledge", "Knowledge"], ["/dashboard/leads", "Leads"], ["/dashboard/settings", "Settings"],
+  ["/dashboard/knowledge", "Knowledge"], ["/dashboard/leads", "Leads"], ["/dashboard/appointments", "Appointments"],
+  ["/dashboard/settings", "Settings"],
 ];
 
 export function DashboardShell({ children }: { children: ReactNode }) {
@@ -264,6 +266,7 @@ export function CallDetail() {
           </Notice>}
           {summary.data?.status === "failed" && <button className="secondary" disabled={busy} onClick={() => void action("retry")}>Retry summary</button>}
         </section>
+        <ToolActivityPanel callId={data.id} />
       </div>
     </div>
   </>;

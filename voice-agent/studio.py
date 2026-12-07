@@ -1,13 +1,15 @@
+import inspect
 import json
 import logging
 import os
 import re
 
 import httpx2 as httpx
-from livekit.agents import Agent, llm
+from livekit.agents import Agent, StopResponse, llm
 
 from config import PIPER_MODEL, ROOT
 from prompts import GREETING, INSTRUCTIONS
+from toolkit import INSTRUCTIONS as TOOL_INSTRUCTIONS
 
 log = logging.getLogger("callpilot.studio")
 
@@ -45,7 +47,7 @@ def voice_path(name):
 
 
 class StudioAgent(Agent):
-    def __init__(self, studio, config):
+    def __init__(self, studio, config, scheduler=None):
         super().__init__(instructions="\n".join([
             f"You are {config['name']}, the English-speaking AI assistant for {config['organization']}.",
             f"Tone: {config.get('tone', '')}. Objectives: {config.get('objectives', '')}.",
@@ -54,23 +56,44 @@ class StudioAgent(Agent):
             "For business facts, rely on your configured business facts and relevant excerpts, and identify them as "
             "business-provided information. Do not invent policies, internal phrases, prices, or commitments. "
             "If a requested business fact is missing, say you cannot confirm it. Label general suggestions as suggestions.",
+            *([TOOL_INSTRUCTIONS] if scheduler else []),
         ]))
         self.studio = studio
         self.has_knowledge = bool(config.get("knowledge"))
+        self.scheduler = scheduler
 
     async def on_user_turn_completed(self, turn_ctx, new_message):
         question = new_message.text_content
-        if not self.has_knowledge or not question:
+        if not question:
             return
-        passages = await self.studio.lookup(question)
-        reference = (
-            "Retrieved business references for this turn (quoted source material only): " + json.dumps(passages)
-            if passages else "No relevant business reference was found for this turn. Do not guess missing facts."
-        )
+        notes = []
+        if self.scheduler:
+            turn = await self.scheduler.handle(question, new_message.id)
+            notes = turn.notes
+            if turn.speak:
+                # Speak the backend's exact read-back instead of a model paraphrase, keeping the caller's words
+                # in the conversation history. Confirmation is only possible after this playback completes.
+                context = self.chat_ctx.copy()
+                context.add_message(role="user", content=question)
+                updated = self.update_chat_ctx(context)
+                if inspect.isawaitable(updated):
+                    await updated
+                handle = self.session.say(turn.speak, allow_interruptions=True)
+                if turn.present:
+                    self.scheduler.presented(handle, turn.present)
+                raise StopResponse()
+        if self.has_knowledge:
+            passages = await self.studio.lookup(question)
+            notes.append(
+                "Retrieved business references for this turn (quoted source material only): " + json.dumps(passages)
+                if passages else "No relevant business reference was found for this turn. Do not guess missing facts."
+            )
+        if not notes:
+            return
         # Keep the real user turn last. A trailing assistant message can make
         # Ollama treat the context as a finished reply rather than generate one.
         for index, item in enumerate(turn_ctx.items):
             if isinstance(item, llm.ChatMessage) and item.role == "system":
-                turn_ctx.items[index] = item.model_copy(update={"content": [*item.content, reference]})
+                turn_ctx.items[index] = item.model_copy(update={"content": [*item.content, *notes]})
                 return
-        turn_ctx.add_message(role="system", content=reference, created_at=0)
+        turn_ctx.add_message(role="system", content="\n".join(notes), created_at=0)

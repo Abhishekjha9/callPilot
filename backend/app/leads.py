@@ -110,7 +110,9 @@ async def save_extracted_lead(db, call, analysis, messages):
         lead = Lead(agent_id=call.agent_id)
         db.add(lead)
     for field, value in data.items():
-        setattr(lead, field, value)
+        # Never erase a known detail (for example one captured by a live tool) with a missing extraction value.
+        if value is not None or getattr(lead, field) is None:
+            setattr(lead, field, value)
     lead.status = analysis.outcome if analysis.outcome in {"interested", "follow_up", "not_interested"} else "new"
     lead.summary, lead.follow_up_required = analysis.summary, analysis.follow_up_required
     if not associated:

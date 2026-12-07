@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { api, formatDate, useResource } from "../lib/dashboard";
-import { json, message, type Agent, type AgentInput, type Source } from "../lib/studio";
+import { json, message, toolOptions, type Agent, type AgentInput, type Source, type ToolName } from "../lib/studio";
 import { CallStudio } from "./call-studio";
 import { Heading, Notice } from "./dashboard";
 
@@ -65,6 +65,7 @@ function AgentEditor({ initial }: { initial?: Agent }) {
       voice: text("voice"), greeting: text("greeting"), language: "en",
       max_duration_seconds: Number(text("max_duration_seconds")), active: initial?.is_default || data.has("active"),
       knowledge_ids: data.getAll("knowledge").map(String),
+      tools: data.getAll("tools").map(String) as ToolName[],
     };
     setSaving(true);
     setError("");
@@ -114,6 +115,16 @@ function AgentEditor({ initial }: { initial?: Agent }) {
           </label>)}
         </div> : <p>No sources yet. <Link href="/dashboard/knowledge">Add knowledge</Link></p>
           : <Notice error={knowledge.error} retry={knowledge.reload} />}
+      </fieldset>
+      <fieldset className="dash-card"><legend>Tools</legend>
+        <p className="scope-note">Tools run on the backend with validated inputs. Bookings are made only after the agent reads
+          the details back and the caller clearly says yes. Set working hours on the agent&apos;s scheduling page.</p>
+        <div className="studio-options">
+          {toolOptions.map(tool => <label key={tool.name} className="studio-checkbox">
+            <input type="checkbox" name="tools" value={tool.name} defaultChecked={initial?.tools?.includes(tool.name)} />
+            {tool.label}{tool.requires && <small className="tool-requires">needs {toolOptions.find(t => t.name === tool.requires)?.label.toLowerCase()}</small>}
+          </label>)}
+        </div>
       </fieldset>
       <fieldset className="dash-card"><legend>Call settings</legend>
         <label>Maximum conversation duration in seconds<input type="number" name="max_duration_seconds" required min={30} max={7200}
@@ -169,6 +180,7 @@ export function AgentDetail({ saved }: { saved?: boolean }) {
       </>}
       <button className="secondary" disabled={busy} onClick={() => void action("duplicate")}>Duplicate</button>
       <Link className="secondary" href={"/dashboard/calls?agent=" + id}>View associated calls</Link>
+      <Link className="secondary" href={home + "/" + id + "/scheduling"}>Scheduling</Link>
       {!agent.archived_at && !agent.is_default && <button className="danger" disabled={busy} onClick={() => setConfirm(true)}>Archive</button>}
     </div>
     {confirm && <section className="dash-card"><p>Archive this agent? Its call history will remain available.</p>
@@ -189,6 +201,10 @@ export function AgentDetail({ saved }: { saved?: boolean }) {
       <h3>System prompt</h3><p className="preserve-text">{agent.system_prompt}</p>
       {agent.objectives && <><h3>Objectives</h3><p>{agent.objectives}</p></>}
       {agent.tone && <><h3>Tone</h3><p>{agent.tone}</p></>}
+      <h3>Tools</h3>
+      {agent.tools.length ? <ul>{agent.tools.map(tool => <li key={tool}>
+        {toolOptions.find(option => option.name === tool)?.label ?? tool}
+      </li>)}</ul> : <p>No tools enabled.</p>}
       <h3>Knowledge sources</h3>
       {agent.knowledge_ids.length ? <ul>
         {agent.knowledge_ids.map(sourceId => <li key={sourceId}><Link href={"/dashboard/knowledge/" + sourceId}>

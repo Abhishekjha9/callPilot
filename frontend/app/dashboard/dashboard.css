@@ -76,3 +76,10 @@
 .embedded-studio .intro { margin-top:12px; }
 @media (max-width: 580px) { .studio-fields { grid-template-columns: 1fr; } }
 .lead-calls { margin-top: 18px; }
+.schedule-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:8px 0; }
+.schedule-row span { color:var(--muted); font-size:13px; }
+.tool-requires, .cell-note { display:block; color:var(--muted); font-size:11px; }
+.studio-form .studio-checkbox .tool-requires { display:inline; margin-left:6px; }
+.event-list { display:grid; gap:8px; padding-left:1.2rem; list-style:decimal; font-size:14px; }
+.dash-pill[data-status="confirmed"] { color: #91edc0; background: #1d3932; }
+.dash-pill:is([data-status="cancelled"], [data-status="declined"], [data-status="expired"]) { color: #ffb0be; background: #442736; }

@@ -18,6 +18,8 @@ from .lifecycle import router as lifecycle_router
 from .knowledge import router as knowledge_router
 from .models import ALEX_ID, Agent, Call, Recording
 from .recordings import router as recording_router
+from .appointments import router as appointment_router
+from .tools import router as tool_router
 from .security import ORIGIN, check_origin, dashboard_required, digest
 
 AGENT_NAME = "callpilot-alex"
@@ -40,7 +42,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="CallPilot AI", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[ORIGIN], allow_methods=["GET", "POST", "PUT", "DELETE"],
-                   allow_headers=["Authorization", "Content-Type", "X-Recording-Duration"], allow_credentials=True)
+                   allow_headers=["Authorization", "Content-Type", "X-Recording-Duration", "Idempotency-Key"], allow_credentials=True)
 
 app.include_router(lifecycle_router)
 app.include_router(dashboard_router)
@@ -49,6 +51,8 @@ app.include_router(agent_router)
 app.include_router(agent_internal)
 app.include_router(knowledge_router)
 app.include_router(lead_router)
+app.include_router(appointment_router)
+app.include_router(tool_router)
 
 
 @app.middleware("http")

@@ -8,6 +8,7 @@ from livekit.plugins import silero
 from config import PIPER_MODEL, validate_livekit
 from history import CallHistory
 from studio import Studio, StudioAgent, voice_path
+from toolkit import Scheduler, ToolSession
 from providers.ollama import LLM_CONNECT_OPTIONS, create_llm, verify_ollama
 from providers.piper import PiperTTS
 from providers.whisper import WhisperSTT
@@ -50,6 +51,12 @@ async def entrypoint(ctx: JobContext):
         await ctx.room.local_participant.set_attributes({"callpilot.error": "agent-config"})
         return
 
+    scheduler = None
+    if config.get("tools"):
+        tool_session = ToolSession(ctx.room.name)
+        if await tool_session.claim():
+            scheduler = Scheduler(tool_session)
+
     session = AgentSession(
         vad=ctx.proc.userdata["vad"],
         stt=ctx.proc.userdata["stt"],
@@ -59,7 +66,7 @@ async def entrypoint(ctx: JobContext):
         turn_handling={
             "turn_detection": "vad",
             "interruption": {"mode": "vad"},
-            "preemptive_generation": {"enabled": not bool(config["knowledge"])},
+            "preemptive_generation": {"enabled": not (config["knowledge"] or scheduler)},
         },
     )
     history.bind(session)
@@ -97,7 +104,7 @@ async def entrypoint(ctx: JobContext):
     ctx.add_shutdown_callback(cleanup)
     await session.start(
         room=ctx.room,
-        agent=StudioAgent(studio, config),
+        agent=StudioAgent(studio, config, scheduler),
         room_options=room_io.RoomOptions(text_input=False, close_on_disconnect=True),
     )
     history.ready = True
