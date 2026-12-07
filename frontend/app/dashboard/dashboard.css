@@ -86,3 +86,8 @@
 .secret-card { border-color: #7958e3; }
 .secret-card code, .dash-main td code { overflow-wrap: anywhere; white-space: normal; font-size: 12px; }
 .payload-preview { background:#1f2233; border-radius:8px; padding:10px; font-size:12px; overflow:auto; max-height:260px; white-space:pre-wrap; }
+
+.setup-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; max-width: 860px; padding-left: 0; list-style: none; }
+.setup-steps li { border-top: 3px solid var(--line); padding-top: 8px; color: #b7bfd2; font-size: 14px; }
+.setup-steps li[aria-current="step"] { border-color: #ae93ff; color: #efe7ff; font-weight: 650; }
+@media (max-width: 580px) { .setup-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

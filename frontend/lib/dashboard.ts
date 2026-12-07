@@ -18,7 +18,7 @@ export function expectOrganization(id: string | null) {
 
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
-  if (expectedOrganization) headers.set("X-CallPilot-Organization", expectedOrganization);
+  if (expectedOrganization && !headers.has("X-CallPilot-Organization")) headers.set("X-CallPilot-Organization", expectedOrganization);
   const response = await fetch(API + "/api" + path, {
     ...options, headers, credentials: "include", cache: "no-store",
     signal: options.signal ?? AbortSignal.timeout(10000),

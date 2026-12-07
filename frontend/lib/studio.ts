@@ -129,3 +129,9 @@ export function json(method: string, data?: unknown): RequestInit {
 export function message(error: unknown) {
   return error instanceof Error ? error.message : "The request failed.";
 }
+
+export const receptionistInstructions = "You are the business’s receptionist. Keep answers brief and friendly. Use the business knowledge for factual answers. If you are unsure, say so and offer a follow-up.";
+
+export function textKnowledge(content: string, method: "POST" | "PUT" = "POST"): RequestInit {
+  return { method, body: new Blob([content], { type: "text/plain;charset=utf-8" }), signal: AbortSignal.timeout(25000) };
+}

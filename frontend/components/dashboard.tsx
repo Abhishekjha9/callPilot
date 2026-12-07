@@ -2,14 +2,17 @@
 
 import Link from "next/link";
 import { useParams, usePathname } from "next/navigation";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { API, RECORDING_MISSING, api, duration, expectOrganization, formatDate, label, recordingMissing, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
-import { Account, OrganizationControls, type Session } from "./account";
+import { Account, OrganizationControls, type Organization, type Session } from "./account";
 import { ToolActivityPanel } from "./appointment-studio";
+
+const ActiveOrganization = createContext<Organization | null>(null);
+export function useActiveOrganization() { return useContext(ActiveOrganization); }
 
 const links = [
   ...(process.env.NEXT_PUBLIC_CALLPILOT_DEMO === "1" ? [["/dashboard/demo", "Interview demo"]] : []),
-  ["/dashboard", "Overview"], ["/dashboard/calls", "Calls"],
+  ["/dashboard", "Overview"], ["/dashboard/setup", "Guided setup"], ["/dashboard/calls", "Calls"],
   ["/dashboard/analytics", "Analytics"], ["/dashboard/agents", "Agents"],
   ["/dashboard/knowledge", "Knowledge"], ["/dashboard/leads", "Leads"], ["/dashboard/appointments", "Appointments"],
   ["/dashboard/integrations", "Integrations"], ["/dashboard/organization", "Organization"], ["/dashboard/settings", "Settings"],
@@ -46,7 +49,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
     <aside className="dash-sidebar">
       <Link className="brand" href="/"><span className="mark" aria-hidden="true">◈</span> CallPilot <span>AI</span></Link>
       <nav aria-label="Dashboard">
-        {current?.organization && links.filter(([href]) => href !== "/dashboard/integrations" || current.organization?.role !== "member").map(([href, name]) => {
+        {current?.organization && links.filter(([href]) => !["/dashboard/setup", "/dashboard/integrations"].includes(href) || current.organization?.role !== "member").map(([href, name]) => {
           const current = href === "/dashboard" ? nav === href : nav.startsWith(href);
           return <Link key={href} href={href} aria-current={current ? "page" : undefined}>{name}</Link>;
         })}
@@ -57,7 +60,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
     </aside>
     <main className="dash-main">
       {error && <p className="dash-error" role="alert">{error}</p>}
-      {current?.organization ? readyOrg !== orgId ? <Notice /> : <div key={current.organization.id + ":" + current.user.id + ":" + current.organization.role}>{children}</div>
+      {current?.organization ? readyOrg !== orgId ? <Notice /> : <div key={current.organization.id + ":" + current.user.id + ":" + current.organization.role}><ActiveOrganization.Provider value={current.organization}>{children}</ActiveOrganization.Provider></div>
         : current ? <Notice>Choose or create an organization to continue.</Notice>
         : current === null || session.status === 401 ? <Account complete={setChanged} />
         : <Notice error={session.error} retry={session.reload} />}
@@ -105,11 +108,19 @@ function Chart({ data }: { data: Overview["daily"] }) {
 }
 
 export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
+  const organization = useActiveOrganization();
+  const agents = useResource<{ archived_at: string | null }[]>("/agents");
   const [days, setDays] = useState(14);
   const source = useResource<Overview>("/dashboard/overview?days=" + days, 10000);
   const data = source.data;
   return <>
     <Heading title={analytics ? "Analytics" : "Overview"} description="Call activity and conversation duration across your workspace." />
+    {!analytics && organization && organization.role !== "member" && agents.data?.every(agent => agent.archived_at) &&
+      <section className="dash-card">
+        <h2>Set up your first receptionist</h2>
+        <p>Add business details and try a browser call when you’re ready.</p>
+        <Link className="primary" href="/dashboard/setup">Start guided setup</Link>
+      </section>}
     {!data ? <Notice error={source.error} retry={source.reload} /> : <>
       <div className="metric-grid">
         {[

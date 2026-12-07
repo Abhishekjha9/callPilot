@@ -4,9 +4,10 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { api, formatDate, useResource } from "../lib/dashboard";
-import { json, message, toolOptions, type Agent, type AgentInput, type Source, type ToolName } from "../lib/studio";
+import { json, message, receptionistInstructions, toolOptions, type Agent, type AgentInput, type Source, type ToolName } from "../lib/studio";
 import { CallStudio } from "./call-studio";
-import { Heading, Notice } from "./dashboard";
+import { EditorMode } from "./editor-mode";
+import { Heading, Notice, useActiveOrganization } from "./dashboard";
 
 const home = "/dashboard/agents";
 
@@ -16,10 +17,14 @@ function agentStatus(agent: Agent) {
 
 export function AgentDirectory() {
   const agents = useResource<Agent[]>("/agents");
+  const canEdit = useActiveOrganization()?.role !== "member";
   return <>
     <div className="studio-heading"><Heading title="Agent Studio" description="Configure voice assistants and test them in the browser." />
-      <Link className="primary studio-action" href={home + "/new"}>Create agent</Link></div>
-    {!agents.data ? <Notice error={agents.error} retry={agents.reload} /> : <div className="studio-cards">
+      {canEdit && <Link className="primary studio-action" href={home + "/new"}>Create agent</Link>}</div>
+    {!agents.data ? <Notice error={agents.error} retry={agents.reload} /> : !agents.data.length ? <section className="dash-card">
+      <h2>No agents yet</h2><p>Your receptionists will appear here.</p>
+      {canEdit && <Link href="/dashboard/setup">Set up your first receptionist</Link>}
+    </section> : <div className="studio-cards">
       {agents.data.map(agent => <section className="dash-card" key={agent.id}>
         <div className="dashboard-heading">
           <h2><Link href={home + "/" + agent.id}>{agent.name}</Link></h2>
@@ -53,6 +58,7 @@ function AgentEditor({ initial }: { initial?: Agent }) {
   const voices = useResource<string[]>("/agents/voices");
   const knowledge = useResource<Source[]>("/knowledge");
   const [saving, setSaving] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
   const [error, setError] = useState("");
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -84,6 +90,7 @@ function AgentEditor({ initial }: { initial?: Agent }) {
     <Heading title={initial ? "Edit " + initial.name : "Create agent"} description="Changes apply to new calls after you save." />
     {error && <p className="dash-error" role="alert">{error}</p>}
     <form onSubmit={save} className="studio-form">
+      <EditorMode advanced={advanced} onChange={setAdvanced} />
       <fieldset className="dash-card"><legend>Identity</legend>
         <div className="studio-fields">
           <label>Name<input name="name" required maxLength={80} defaultValue={initial?.name} /></label>
@@ -91,21 +98,24 @@ function AgentEditor({ initial }: { initial?: Agent }) {
         </div>
         <label>Description<textarea name="description" rows={2} maxLength={2000} defaultValue={initial?.description} /></label>
       </fieldset>
-      <fieldset className="dash-card"><legend>Personality</legend>
-        <label>System prompt<textarea name="system_prompt" required rows={5} maxLength={8000} defaultValue={initial?.system_prompt} /></label>
+      <fieldset className="dash-card"><legend>Receptionist behavior</legend>
+        <label>First greeting<textarea name="greeting" required rows={2} maxLength={500} defaultValue={initial?.greeting} /></label>
+        <div hidden={!advanced}>
+          <label>System prompt<textarea name="system_prompt" required rows={5} maxLength={8000}
+            onInvalid={() => setAdvanced(true)} defaultValue={initial?.system_prompt ?? receptionistInstructions} /></label>
+        </div>
         <label>Tone<input name="tone" maxLength={120} defaultValue={initial?.tone} /></label>
-        <label>Conversation objectives<textarea name="objectives" rows={3} maxLength={3000} defaultValue={initial?.objectives} /></label>
+        <label>What should your receptionist do?<textarea name="objectives" rows={3} maxLength={3000} defaultValue={initial?.objectives} /></label>
       </fieldset>
-      <fieldset className="dash-card"><legend>Voice</legend>
+      <fieldset hidden={!advanced} className="dash-card"><legend>Voice</legend>
         {!voices.data ? <Notice error={voices.error} retry={voices.reload} /> : <div className="studio-fields">
           <label>Piper voice<select name="voice" required defaultValue={initial?.voice ?? voices.data[0] ?? ""}>
             {!voices.data.length && <option value="">No English Piper voice installed</option>}
-            {initial && !voices.data.includes(initial.voice) && <option value="" disabled>{initial.voice} is unavailable</option>}
+            {initial && !voices.data.includes(initial.voice) && <option value={initial.voice}>{initial.voice} is unavailable</option>}
             {voices.data.map(voice => <option value={voice} key={voice}>{voice}</option>)}
           </select></label>
           <label>Language<select name="language" defaultValue="en"><option value="en">English</option></select></label>
         </div>}
-        <label>First greeting<textarea name="greeting" required rows={2} maxLength={500} defaultValue={initial?.greeting} /></label>
       </fieldset>
       <fieldset className="dash-card"><legend>Knowledge</legend>
         {knowledge.data ? knowledge.data.length ? <div className="studio-options">
@@ -116,7 +126,7 @@ function AgentEditor({ initial }: { initial?: Agent }) {
         </div> : <p>No sources yet. <Link href="/dashboard/knowledge">Add knowledge</Link></p>
           : <Notice error={knowledge.error} retry={knowledge.reload} />}
       </fieldset>
-      <fieldset className="dash-card"><legend>Tools</legend>
+      <fieldset hidden={!advanced} className="dash-card"><legend>Tools</legend>
         <p className="scope-note">Tools run on the backend with validated inputs. Bookings are made only after the agent reads
           the details back and the caller clearly says yes. Set working hours on the agent&apos;s scheduling page.</p>
         <div className="studio-options">
@@ -126,8 +136,8 @@ function AgentEditor({ initial }: { initial?: Agent }) {
           </label>)}
         </div>
       </fieldset>
-      <fieldset className="dash-card"><legend>Call settings</legend>
-        <label>Maximum conversation duration in seconds<input type="number" name="max_duration_seconds" required min={30} max={7200}
+      <fieldset hidden={!advanced} className="dash-card"><legend>Call settings</legend>
+        <label>Maximum conversation duration in seconds<input type="number" name="max_duration_seconds" required min={30} max={7200} onInvalid={() => setAdvanced(true)}
           defaultValue={initial?.max_duration_seconds ?? 900} /></label>
         <label className="studio-checkbox"><input type="checkbox" name="active" defaultChecked={initial?.active ?? true}
           disabled={initial?.is_default} /> Active and available for calls</label>

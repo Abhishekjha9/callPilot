@@ -4,8 +4,9 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { api, formatDate, useResource } from "../lib/dashboard";
-import { json, message, type Agent, type Source } from "../lib/studio";
-import { Heading, Notice } from "./dashboard";
+import { json, message, textKnowledge, type Agent, type Source } from "../lib/studio";
+import { EditorMode } from "./editor-mode";
+import { Heading, Notice, useActiveOrganization } from "./dashboard";
 
 const home = "/dashboard/knowledge";
 type SourceDetail = Source & { preview: string; agent_ids: string[] };
@@ -13,10 +14,11 @@ type SourceDetail = Source & { preview: string; agent_ids: string[] };
 export function KnowledgeDirectory() {
   const sources = useResource<Source[]>("/knowledge");
   const [show, setShow] = useState(false);
+  const canEdit = useActiveOrganization()?.role !== "member";
   return <>
     <div className="studio-heading">
       <Heading title="Knowledge base" description="Add business documents and FAQs to ground agent answers." />
-      <button className="primary" onClick={() => setShow(!show)} aria-expanded={show}>{show ? "Hide upload" : "Add source"}</button>
+      {canEdit && <button className="primary" onClick={() => setShow(!show)} aria-expanded={show}>{show ? "Close form" : "Add knowledge"}</button>}
     </div>
     {show && <UploadSource />}
     {!sources.data ? <Notice error={sources.error} retry={sources.reload} /> : sources.data.length ?
@@ -26,13 +28,18 @@ export function KnowledgeDirectory() {
           <span className="dash-pill">{source.status}</span>
         </div>
         <p>{source.kind.toUpperCase()} · Updated {formatDate(source.updated_at)}</p>
-      </section>)}</div> : <Notice>No knowledge sources yet.</Notice>}
+      </section>)}</div> : <section className="dash-card"><h2>No knowledge yet</h2>
+        <p>Start with opening hours, services, or questions callers ask often.</p>
+        {canEdit && !show && <button className="secondary" onClick={() => setShow(true)}>Write your first source</button>}
+      </section>}
   </>;
 }
 
 function UploadSource({ initial, onSaved }: { initial?: Source; onSaved?: () => void }) {
   const router = useRouter();
-  const [kind, setKind] = useState(initial?.kind === "faq" ? "faq" : "file");
+  const [advanced, setAdvanced] = useState(false);
+  const [kind, setKind] = useState(initial && initial.kind !== "faq" ? "file" : "faq");
+  const faq = !advanced || kind === "faq";
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -41,15 +48,14 @@ function UploadSource({ initial, onSaved }: { initial?: Source; onSaved?: () => 
     const form = new FormData(event.currentTarget);
     const name = String(form.get("name") ?? "");
     const contents = form.get("file");
-    const faq = kind === "faq";
     if (!faq && (!(contents instanceof File) || !contents.name)) {
       setError("Choose a PDF, Markdown, or TXT file.");
       return;
     }
-    const body = faq
-      ? new Blob([String(form.get("faq") ?? "")], { type: "text/plain;charset=utf-8" })
-      : contents as File;
-    if (body.size > 8 * 1024 * 1024) {
+    const method = initial ? "PUT" : "POST";
+    const request = faq ? textKnowledge(String(form.get("faq") ?? ""), method)
+      : { method, body: contents as File, signal: AbortSignal.timeout(25000) };
+    if (request.body instanceof Blob && request.body.size > 8 * 1024 * 1024) {
       setError("Select a file under 8 MiB.");
       return;
     }
@@ -58,9 +64,7 @@ function UploadSource({ initial, onSaved }: { initial?: Source; onSaved?: () => 
     setBusy(true);
     setError("");
     try {
-      const saved = await api<Source>("/knowledge" + (initial ? "/" + initial.id : "") + "?" + params, {
-        method: initial ? "PUT" : "POST", body, signal: AbortSignal.timeout(25000),
-      });
+      const saved = await api<Source>("/knowledge" + (initial ? "/" + initial.id : "") + "?" + params, request);
       if (onSaved) onSaved();
       else router.push(home + "/" + saved.id);
     } catch (reason) {
@@ -73,11 +77,13 @@ function UploadSource({ initial, onSaved }: { initial?: Source; onSaved?: () => 
   return <form className="dash-card studio-form" onSubmit={upload}>
     <h2>{initial ? "Replace source" : "Add knowledge source"}</h2>
     <label>Source name<input name="name" required maxLength={150} defaultValue={initial?.name} /></label>
-    <label>Content type<select value={kind} onChange={event => setKind(event.target.value)}>
+    <EditorMode advanced={advanced} onChange={setAdvanced} />
+    {advanced && <label>Content type<select value={kind} onChange={event => setKind(event.target.value)}>
       <option value="file">Document</option><option value="faq">Manual FAQ or plain text</option>
-    </select></label>
-    {kind === "file" ? <label>Document<input name="file" required type="file" accept=".pdf,.txt,.md,.markdown" /></label>
-      : <label>FAQ content<textarea name="faq" required rows={7} maxLength={300000} placeholder="Question and answer" /></label>}
+    </select></label>}
+    <div hidden={faq}><label>Document<input name="file" required={!faq} disabled={faq} type="file" accept=".pdf,.txt,.md,.markdown" /></label></div>
+    <div hidden={!faq}><label>Business information or FAQs<textarea name="faq" required={faq} disabled={!faq} rows={7}
+      maxLength={300000} placeholder="Example: What are your opening hours? We’re open Monday to Friday, 9 am to 5 pm." /></label></div>
     {error && <p role="alert" className="dash-error">{error}</p>}
     {busy && <p role="status">Processing source…</p>}
     <button className="primary" disabled={busy} type="submit">{initial ? "Save replacement" : "Add source"}</button>

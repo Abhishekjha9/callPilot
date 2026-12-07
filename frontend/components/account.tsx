@@ -18,7 +18,7 @@ function useToken() {
 export function Account({ mode = "login", complete }:
   {mode?: "login" | "signup" | "forgot" | "reset" | "invite"; complete?: (session: Session) => void}) {
   const router = useRouter();
-  const finish = complete ?? (() => router.replace("/dashboard"));
+  const finish = complete ?? (() => router.replace(mode === "signup" ? "/dashboard/setup" : "/dashboard"));
   const hydrated = useSyncExternalStore(noEvents, () => true, () => false);
   const token = useToken();
   const [busy, setBusy] = useState(false);
