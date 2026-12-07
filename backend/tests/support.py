@@ -7,6 +7,7 @@ clearly a test database, and never the database configured in DATABASE_URL for t
 """
 import asyncio
 import os
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,6 +22,21 @@ from backend.app.models import ALEX_ID
 ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = str(Path(__file__).resolve().parents[1] / "alembic.ini")
 KEEP = {"alembic_version"}
+PRODUCTION_DATA = (ROOT / ".callpilot").resolve()
+# One private scratch area per test process: tests never fall back to production recording or secret paths.
+SCRATCH = Path(tempfile.mkdtemp(prefix="callpilot-tests-"))
+
+
+def isolate_storage():
+    """Point recordings and secrets at test-only paths unless a test chose its own, and refuse production paths."""
+    os.environ.setdefault("CALLPILOT_MAX_CONCURRENT_CALLS", "100")  # tests open many calls; admission has its own test
+    os.environ.setdefault("RECORDING_DIR", str(SCRATCH / "recordings"))
+    os.environ.setdefault("CALLPILOT_SECRET_FILE", str(SCRATCH / "integration-secrets.json"))
+    os.environ.setdefault("CALLPILOT_SECRETS_KEY_FILE", str(SCRATCH / "keys" / "secrets.key"))
+    for name in ("RECORDING_DIR", "CALLPILOT_SECRET_FILE"):
+        path = Path(os.environ[name]).resolve()
+        if path == PRODUCTION_DATA or PRODUCTION_DATA in path.parents:
+            raise RuntimeError(f"Refusing to run tests with {name} inside the production data directory.")
 
 
 def _identity(url):
@@ -61,6 +77,7 @@ async def _truncate(url):
 def reset_test_database():
     """Migrate the dedicated test database to head and empty every application table except the seeded agent."""
     url = test_database_url()
+    isolate_storage()
     previous = os.environ.get("DATABASE_URL")
     os.environ["DATABASE_URL"] = url
     try:

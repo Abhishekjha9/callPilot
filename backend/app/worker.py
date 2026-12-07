@@ -10,8 +10,7 @@ from aiohttp import ClientTimeout
 import httpx
 from livekit import api
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, func, or_, select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import func, or_, select
 
 from .config import Settings
 from .database import now, open_database
@@ -20,7 +19,7 @@ from .tools import expire_holds
 from .lifecycle import OPEN, close_call
 from .leads import LeadDraft, save_extracted_lead
 from .models import Call, Recording, Summary, SummaryJob, Transcript
-from .recordings import LocalRecordingStorage, delete_recording, retention_days
+from .storage_guard import enforce_environment, maintain_recordings
 
 log = logging.getLogger("callpilot.worker")
 
@@ -186,45 +185,6 @@ async def reconcile(factory, livekit):
                 await close_call(db, call, "failed", "connection_expired")
 
 
-async def maintain_recordings(factory, sweep=False):
-    deadline = now() - timedelta(days=retention_days())
-    async with factory.begin() as db:
-        rows = (await db.execute(select(Call, Recording).join(Recording, Recording.call_id == Call.id).where(or_(
-            and_(Recording.status == "pending", Call.ended_at < now() - timedelta(minutes=5)),
-            and_(Recording.status != "deleted", Recording.created_at < deadline),
-        )).with_for_update(of=Call, skip_locked=True))).all()
-        for call, recording in rows:
-            if recording.created_at < deadline:
-                await delete_recording(call, recording)
-            else:
-                call.recording_status = recording.status = "incomplete"
-    store = LocalRecordingStorage()
-    if sweep and store.root.is_dir():
-        async with factory() as db:
-            keys = set(await db.scalars(select(Recording.storage_path).where(Recording.storage_path.is_not(None))))
-            identity = await database_identity(db)
-        if not await asyncio.to_thread(store.may_sweep, identity, keys):
-            log.warning("Skipping the recording orphan sweep: %s belongs to another database or holds files this "
-                        "database does not reference. Set RECORDING_DIR per database.", store.root)
-            return
-        for path in store.root.iterdir():
-            if path.name == store.OWNER:
-                continue
-            if path.is_file() and path.name not in keys and path.stat().st_mtime < (now() - timedelta(hours=1)).timestamp():
-                await asyncio.to_thread(store.delete, path.name)
-
-
-async def database_identity(db) -> str:
-    """Stable identity of the connected database: cluster system identifier (when readable) plus database name."""
-    name = await db.scalar(text("SELECT current_database()"))
-    try:
-        async with db.begin_nested():
-            system = await db.scalar(text("SELECT system_identifier::text FROM pg_control_system()"))
-    except DBAPIError:
-        system = await db.scalar(text("SELECT inet_server_port()::text"))
-    return f"{system}:{name}"
-
-
 async def repeat(action, delay):
     while True:
         try:
@@ -238,6 +198,7 @@ async def run():
     engine, factory = open_database()
     if not factory:
         raise SystemExit("Set DATABASE_URL before starting the worker.")
+    enforce_environment()  # refuse to run test workers against production storage (and vice versa)
     settings = Settings.from_env()
     try:
         async with api.LiveKitAPI(settings.url, settings.key, settings.secret, timeout=ClientTimeout(total=8)) as livekit:

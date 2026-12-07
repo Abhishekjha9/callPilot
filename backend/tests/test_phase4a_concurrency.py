@@ -218,5 +218,26 @@ class SlotConcurrencyTests(unittest.TestCase):
         self.assertEqual([r.json()["result"] for r in results], ["confirmed", "confirmed"])  # adjacent, not overlapping
 
 
+    def test_capacity_admits_one_call_and_tells_others_the_line_is_busy(self):
+        def token():
+            with httpx.Client(base_url=self.base, timeout=15, cookies=self.dashboard.cookies) as client:
+                return client.post("/api/livekit/token", json={"agent_id": self.agent_id})
+        with patch.dict(os.environ, {"CALLPILOT_MAX_CONCURRENT_CALLS": "1"}):
+            results = self.race([token for _ in range(5)])
+            self.assertEqual(sorted(r.status_code for r in results), [200, 503, 503, 503, 503])
+            busy = next(r for r in results if r.status_code == 503)
+            self.assertEqual((busy.json()["detail"], busy.headers["Retry-After"]),
+                             ("All lines are busy right now. Please try again in a few minutes.", "60"))
+            self.assertEqual(self.db(lambda db: db.scalar(select(func.count()).select_from(Call))), 1)  # no orphan rows
+
+            self.db(lambda db: db.execute(update(Call).values(status="completed", ended_at=now())))
+            self.assertEqual(token().status_code, 200)  # a finished call frees the line
+            self.db(lambda db: db.execute(update(Call).values(created_at=now() - timedelta(hours=1))))
+            self.assertEqual(token().status_code, 200)  # a stale, unreconciled call does not block forever
+        with patch.dict(os.environ, {"CALLPILOT_MAX_CONCURRENT_CALLS": "2"}):
+            self.db(lambda db: db.execute(update(Call).values(status="completed")))
+            self.assertEqual(sorted(r.status_code for r in self.race([token for _ in range(4)])), [200, 200, 503, 503])
+
+
 if __name__ == "__main__":
     unittest.main()

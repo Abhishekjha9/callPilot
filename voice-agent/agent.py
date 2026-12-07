@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 
 from livekit import api
 from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, SessionConnectOptions, cli, room_io
@@ -13,7 +14,25 @@ from providers.ollama import LLM_CONNECT_OPTIONS, create_llm, verify_ollama
 from providers.piper import PiperTTS
 from providers.whisper import WhisperSTT
 
-server = AgentServer(num_idle_processes=1, initialize_process_timeout=25, host="127.0.0.1", port=0)
+def max_concurrent_calls() -> int:
+    try:
+        return max(1, int(os.getenv("CALLPILOT_MAX_CONCURRENT_CALLS", "1")))
+    except ValueError:
+        return 1
+
+
+def call_load(server: AgentServer) -> float:
+    """Load is the share of call slots in use, not momentary CPU.
+
+    The default load measure is system CPU, which on a laptop that also runs Ollama and Whisper crosses the 0.7
+    threshold during a single call, so LiveKit refused other calls at random. A fixed slot count, shared with the
+    backend's admission control, makes capacity predictable; the backend tells extra callers the line is busy.
+    """
+    return min(1.0, len(server.active_jobs) / max_concurrent_calls())
+
+
+server = AgentServer(num_idle_processes=1, initialize_process_timeout=25, host="127.0.0.1", port=0,
+                     load_fnc=call_load, load_threshold=0.99)
 logger = logging.getLogger("callpilot")
 
 

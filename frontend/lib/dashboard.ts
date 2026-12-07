@@ -63,8 +63,13 @@ export type Call = {
   recording_status: string;
   recording_consent: "granted" | "declined" | "undecided";
   recording_stopped_at: string | null;
+  recording_file_available: boolean | null;
   summary_status: string | null;
 };
+
+export const RECORDING_MISSING = "Recording unavailable — recovery pending.";
+export const recordingMissing = (call: Pick<Call, "recording_status" | "recording_file_available">) =>
+  call.recording_status === "ready" && call.recording_file_available === false;
 export type Overview = {
   total: number; completed: number; unsuccessful: number; average_duration_seconds: number;
   conversation_seconds: number; today: number; daily: { date: string; calls: number }[]; recent: Call[];

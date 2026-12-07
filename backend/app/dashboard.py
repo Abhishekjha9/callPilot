@@ -9,8 +9,8 @@ from sqlalchemy import Date, cast, func, or_, select
 
 from .database import now
 from .lifecycle import sessions
-from .models import Agent, Call, Summary, SummaryJob, Transcript
-from .recordings import retention_days
+from .models import Agent, Call, Recording, Summary, SummaryJob, Transcript
+from .recordings import LocalRecordingStorage, retention_days
 from .security import COOKIE, check_origin, dashboard_cookie, dashboard_required, matches
 
 router = APIRouter(prefix="/api")
@@ -59,6 +59,9 @@ class CallRow(BaseModel):
     recording_status: str
     recording_consent: str
     recording_stopped_at: datetime | None
+    # Checked on every read and never written back: a "ready" recording whose file is missing stays "ready" in
+    # the database (for recovery) and is reported here as unavailable.
+    recording_file_available: bool | None = None
     summary_status: str | None
 
 
@@ -112,13 +115,22 @@ class Overview(BaseModel):
 
 
 def rows():
-    return select(Call, Agent, SummaryJob.status).join(Agent, Agent.id == Call.agent_id).outerjoin(
+    return select(Call, Agent, SummaryJob.status, Recording.storage_path).join(Agent, Agent.id == Call.agent_id).outerjoin(
         SummaryJob, SummaryJob.call_id == Call.id
-    )
+    ).outerjoin(Recording, Recording.call_id == Call.id)
+
+
+def file_available(status, storage_path):
+    if status != "ready":
+        return None
+    try:
+        return bool(storage_path) and LocalRecordingStorage().path(storage_path).is_file()
+    except (ValueError, OSError):
+        return False
 
 
 def serialize(row):
-    call, agent, summary_status = row
+    call, agent, summary_status, storage_path = row
     return CallRow(
         id=call.id, agent_id=agent.id, agent_name=(call.agent_snapshot or {}).get("name", agent.name),
         agent_description=(call.agent_snapshot or {}).get("description", agent.description),
@@ -126,6 +138,7 @@ def serialize(row):
         duration_seconds=call.duration_seconds, status=call.status,
         disconnect_reason=call.disconnect_reason, recording_status=call.recording_status, recording_consent=call.recording_consent,
         recording_stopped_at=call.recording_stopped_at, summary_status=summary_status,
+        recording_file_available=file_available(call.recording_status, storage_path),
     )
 
 

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useParams, usePathname } from "next/navigation";
 import { useState, type FormEvent, type ReactNode } from "react";
-import { API, api, duration, formatDate, label, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
+import { API, RECORDING_MISSING, api, duration, formatDate, label, recordingMissing, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
 import { ToolActivityPanel } from "./appointment-studio";
 
 const links = [
@@ -95,7 +95,7 @@ export function CallTable({ calls }: { calls: Call[] }) {
       <td>{call.started_at ? formatDate(call.started_at) : "—"}</td>
       <td>{call.ended_at ? duration(call.duration_seconds) : "—"}</td>
       <td><span className="dash-pill" data-status={call.status}>{label(call.status)}</span></td>
-      <td>{label(call.recording_status)}</td>
+      <td>{recordingMissing(call) ? <span className="dash-pill" data-status="failed" title={RECORDING_MISSING}>Unavailable</span> : label(call.recording_status)}</td>
       <td>{label(call.summary_status)}</td>
     </tr>)}</tbody>
   </table></div>;
@@ -242,9 +242,10 @@ export function CallDetail() {
       </section>
       <div>
         <section className="dash-card">
-          <div className="dashboard-heading"><h2>Recording</h2><span className="dash-pill">{label(data.recording_status)}</span></div>
+          <div className="dashboard-heading"><h2>Recording</h2><span className="dash-pill" data-status={recordingMissing(data) ? "failed" : undefined}>{recordingMissing(data) ? "Unavailable" : label(data.recording_status)}</span></div>
           <p>Consent {label(data.recording_consent)}{data.recording_stopped_at && " · Stopped " + formatDate(data.recording_stopped_at)}</p>
-          {data.recording_status === "ready" ? <>
+          {recordingMissing(data) ? <p className="dash-error" role="status">{RECORDING_MISSING} Playback and download are disabled
+            until the file is restored. The call, transcript and summary are unaffected.</p> : data.recording_status === "ready" ? <>
             <audio controls preload="metadata" src={recording} aria-label="Call recording" onError={() => setError("Recording playback is unavailable.")} />
             <div className="record-actions">
               <a className="secondary" href={recording + "/download"}>Download</a>

@@ -187,7 +187,7 @@ function Studio({ room, onNewSession, target, embedded }: StudioProps & { room: 
     const timer = window.setTimeout(() => {
       operation.current?.abort();
       operation.current = null;
-      setFailure("The assistant did not become ready. Check the agent worker and local models, then retry.");
+      setFailure("The assistant is busy or unavailable right now, so the call was ended. Please try again in a few minutes.");
       setPhase("Error");
       if (capture.current) {
         void capture.current.recorder.finish(false);
@@ -195,7 +195,7 @@ function Studio({ room, onNewSession, target, embedded }: StudioProps & { room: 
         setCaptureStatus("Recording incomplete.");
       }
       void room.disconnect();
-    }, 25000);
+    }, 20000);  // normal dispatch takes a few seconds; never leave a caller in silence longer than this
     return () => window.clearTimeout(timer);
   }, [phase, room, state]);
 

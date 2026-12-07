@@ -45,7 +45,7 @@ class PostgresTests(unittest.TestCase):
             "LIVEKIT_URL": "ws://127.0.0.1:7880",
             "LIVEKIT_API_KEY": "test-key", "LIVEKIT_API_SECRET": "test-secret-for-persistent-integration",
             "DASHBOARD_KEY": "integration-dashboard-key", "CALLPILOT_SERVICE_KEY": "integration-worker-key",
-            "RECORDING_DIR": recordings,
+            "RECORDING_DIR": recordings, "RECORDING_RETENTION_ENABLED": "1",  # retention is off in tests by default
         }):
             migration = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
             command.upgrade(migration, "head")

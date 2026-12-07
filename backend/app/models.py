@@ -415,3 +415,17 @@ class InboundReceipt(Base):
     signed_at: Mapped[datetime]
     payload: Mapped[dict] = mapped_column(JSONB)
     received_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class StorageClaim(Base):
+    """This database's half of a two-sided claim on a storage directory (the other half is a marker file in it).
+
+    Cleanup runs only when both halves exist and match, so a directory is never cleaned by a database that did
+    not claim it, even if a marker file is copied, edited or left behind.
+    """
+    __tablename__ = "storage_claims"
+    kind: Mapped[str] = mapped_column(String(40), primary_key=True)
+    root: Mapped[str] = mapped_column(Text)
+    token: Mapped[str] = mapped_column(String(64))
+    database_identity: Mapped[str] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(default=now)
