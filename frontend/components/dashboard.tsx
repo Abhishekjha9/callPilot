@@ -3,19 +3,20 @@
 import Link from "next/link";
 import { useParams, usePathname } from "next/navigation";
 import { createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { API, RECORDING_MISSING, api, duration, expectOrganization, formatDate, label, recordingMissing, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
-import { Account, OrganizationControls, type Organization, type Session } from "./account";
+import { API, RECORDING_MISSING, api, callChannel, duration, expectOrganization, formatDate, label, recordingMissing, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
+import { Account, type Organization, type Session } from "./account";
+import type { Agent } from "../lib/studio";
+import { OutboundCampaignPanel } from "./outbound-campaign";
 import { ToolActivityPanel } from "./appointment-studio";
 
 const ActiveOrganization = createContext<Organization | null>(null);
 export function useActiveOrganization() { return useContext(ActiveOrganization); }
 
 const links = [
-  ...(process.env.NEXT_PUBLIC_CALLPILOT_DEMO === "1" ? [["/dashboard/demo", "Interview demo"]] : []),
-  ["/dashboard", "Overview"], ["/dashboard/setup", "Guided setup"], ["/dashboard/calls", "Calls"],
+  ["/dashboard", "Dashboard"], ["/dashboard/setup", "Guided setup"], ["/dashboard/calls", "Calls"],
   ["/dashboard/analytics", "Analytics"], ["/dashboard/agents", "Agents"],
   ["/dashboard/knowledge", "Knowledge"], ["/dashboard/leads", "Leads"], ["/dashboard/appointments", "Appointments"],
-  ["/dashboard/integrations", "Integrations"], ["/dashboard/organization", "Organization"], ["/dashboard/settings", "Settings"],
+  ["/dashboard/integrations", "Integrations"], ["/dashboard/settings", "Settings"], ["/dashboard/developer", "Developer / Test"],
 ];
 
 export function DashboardShell({ children }: { children: ReactNode }) {
@@ -47,21 +48,21 @@ export function DashboardShell({ children }: { children: ReactNode }) {
 
   return <div className="dash-shell">
     <aside className="dash-sidebar">
-      <Link className="brand" href="/"><span className="mark" aria-hidden="true">◈</span> CallPilot <span>AI</span></Link>
+      <Link className="brand" href="/dashboard"><span className="mark" aria-hidden="true">◈</span> CallPilot <span>AI</span></Link>
       <nav aria-label="Dashboard">
         {current?.organization && links.filter(([href]) => !["/dashboard/setup", "/dashboard/integrations"].includes(href) || current.organization?.role !== "member").map(([href, name]) => {
           const current = href === "/dashboard" ? nav === href : nav.startsWith(href);
           return <Link key={href} href={href} aria-current={current ? "page" : undefined}>{name}</Link>;
         })}
       </nav>
-      <Link className="secondary" href="/">Voice workspace</Link>
-      {current && <><OrganizationControls session={current} changed={setChanged} /><p>{current.user.email}</p></>}
+      {current?.organization && <p>{current.organization.name}</p>}
+      {current && <p>{current.user.email}</p>}
       {current && <button className="secondary" onClick={logout}>Sign out</button>}
     </aside>
     <main className="dash-main">
       {error && <p className="dash-error" role="alert">{error}</p>}
       {current?.organization ? readyOrg !== orgId ? <Notice /> : <div key={current.organization.id + ":" + current.user.id + ":" + current.organization.role}><ActiveOrganization.Provider value={current.organization}>{children}</ActiveOrganization.Provider></div>
-        : current ? <Notice>Choose or create an organization to continue.</Notice>
+        : current ? <Notice>Your account has no business access. Ask your administrator for an invitation.</Notice>
         : current === null || session.status === 401 ? <Account complete={setChanged} />
         : <Notice error={session.error} retry={session.reload} />}
     </main>
@@ -80,12 +81,12 @@ export function Heading({ title, description }: { title: string; description: st
 }
 
 export function CallTable({ calls }: { calls: Call[] }) {
-  if (!calls.length) return <Notice>No matching calls. Calls will appear here when a browser session is created.</Notice>;
+  if (!calls.length) return <Notice>No matching calls. Start a simulated campaign to see results here.</Notice>;
   return <div className="table-scroll"><table>
     <thead><tr>{["Call ID", "Agent", "Start time", "Duration", "Status", "Recording", "Summary"].map(name => <th key={name} scope="col">{name}</th>)}</tr></thead>
     <tbody>{calls.map(call => <tr key={call.id}>
       <td><Link title={call.id} href={"/dashboard/calls/" + call.id}>{call.id.slice(0, 8)}</Link></td>
-      <td>{call.agent_name}</td>
+      <td>{call.agent_name}<small className="cell-note">{callChannel(call)}</small></td>
       <td>{call.started_at ? formatDate(call.started_at) : "—"}</td>
       <td>{call.ended_at ? duration(call.duration_seconds) : "—"}</td>
       <td><span className="dash-pill" data-status={call.status}>{label(call.status)}</span></td>
@@ -109,12 +110,12 @@ function Chart({ data }: { data: Overview["daily"] }) {
 
 export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
   const organization = useActiveOrganization();
-  const agents = useResource<{ archived_at: string | null }[]>("/agents");
+  const agents = useResource<Agent[]>("/agents");
   const [days, setDays] = useState(14);
   const source = useResource<Overview>("/dashboard/overview?days=" + days, 10000);
   const data = source.data;
   return <>
-    <Heading title={analytics ? "Analytics" : "Overview"} description="Call activity and conversation duration across your workspace." />
+    <Heading title={analytics ? "Analytics" : "Dashboard"} description="Call activity and conversation duration across your workspace." />
     {!analytics && organization && organization.role !== "member" && agents.data?.every(agent => agent.archived_at) &&
       <section className="dash-card">
         <h2>Set up your first receptionist</h2>
@@ -129,6 +130,7 @@ export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
           ["Calls today", data.today],
         ].map(([title, value]) => <div className="dash-card metric" key={title}><p>{title}</p><strong>{value}</strong></div>)}
       </div>
+      {!analytics && <OutboundCampaignPanel agents={agents.data ?? []} />}
       <section className="dash-card">
         <div className="dashboard-heading"><h2>Daily call volume</h2><label>Period <select value={days} onChange={event => setDays(Number(event.target.value))}>
           <option value={7}>Last 7 days</option><option value={14}>Last 14 days</option><option value={30}>Last 30 days</option>
@@ -221,7 +223,7 @@ export function CallDetail() {
   const recording = API + "/api" + path + "/recording";
   return <>
     <Link href="/dashboard/calls">← Call history</Link>
-    <Heading title={"Call " + data.id.slice(0, 8)} description={data.agent_name + " · " + data.agent_description} />
+    <Heading title={"Call " + data.id.slice(0, 8)} description={data.agent_name + " · " + callChannel(data) + (data.agent_description ? " · " + data.agent_description : "")} />
     {error && <p className="dash-error" role="alert">{error}</p>}
     <section className="dash-card">
       <dl className="detail-grid">

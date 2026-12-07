@@ -21,6 +21,10 @@ def sessions(request: Request):
     return factory
 
 
+def outbound_metadata(call):
+    return {"mock_outbound": True, "mock_extension": call.mock_number} if call and call.mock_outbound else {}
+
+
 async def close_call(db, call, status, reason, ended=None):
     if call.status not in OPEN:
         return
@@ -33,7 +37,7 @@ async def close_call(db, call, status, reason, ended=None):
                        call_id=call.id, at=call.ended_at)
     await emit(db, call.organization_id, "call.ended", {"call_id": str(call.id), "agent_id": str(call.agent_id), "status": status,
                                   "reason": reason, "duration_seconds": call.duration_seconds,
-                                  "ended_at": call.ended_at.isoformat()})
+                                  "ended_at": call.ended_at.isoformat(), **outbound_metadata(call)})
     await db.execute(insert(SummaryJob).values(
         call_id=call.id, organization_id=call.organization_id, available_at=now() + timedelta(seconds=8)
     ).on_conflict_do_nothing())

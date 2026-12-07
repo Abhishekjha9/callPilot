@@ -29,6 +29,7 @@ from .organizations import router as organization_router
 from .security import ORIGIN, check_origin
 from .call_sessions import AGENT_NAME, admit, room_token, save_call
 from .telephony import router as telephony_router
+from .outbound import router as outbound_router
 
 
 @asynccontextmanager
@@ -74,6 +75,7 @@ app.include_router(inbound_router)
 app.include_router(automation_router)
 app.include_router(automation_receiver)
 app.include_router(telephony_router)
+app.include_router(outbound_router)
 
 
 

@@ -184,7 +184,7 @@ async def check_playback(page, origin, call_id, report):
 
 
 async def check_call(page, session, browser, origin, agent_id, mode, report):
-    await page.goto(origin + "/")
+    await page.goto(origin + "/dashboard/developer")
     await page.wait_for("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Start call')",
                         label="active agent")
     await page.js(f"""(() => {{ const s = document.querySelector('select[aria-label=Agent]');
@@ -209,7 +209,7 @@ async def check_call(page, session, browser, origin, agent_id, mode, report):
     await page.wait_for("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'End call')", 30, "connected")
     await asyncio.sleep(15)
     second = await open_page(session, browser)  # a second caller while the only line is in use
-    await second.goto(origin + "/")
+    await second.goto(origin + "/dashboard/developer")
     await second.wait_for("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Start call')", 30, "second tab")
     await second.click_text("Start call")
     await second.wait_for("document.body.innerText.includes('Record this call?')", label="second consent")

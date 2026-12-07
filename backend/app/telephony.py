@@ -131,7 +131,8 @@ async def guided_call(db, call, config):
     call.status = "active"
     phrase = "My name is Jamie Demo and my email is jamie@example.test."
     messages = (
-        ("agent", config["greeting"]),
+        ("agent", f"Hello, this is {config['name']} calling from {config['organization']}."
+         if call.mock_outbound else config["greeting"]),
         ("caller", phrase),
         ("agent", "Thanks, Jamie. I’ll pass your details to the team."),
     )
@@ -141,7 +142,7 @@ async def guided_call(db, call, config):
     await db.flush()
     if "capture_lead" in config["tools"]:
         await capture_lead(db, call, LeadInput(name="Jamie Demo", email="jamie@example.test", evidence=phrase))
-    await close_call(db, call, "completed", "mock_guided", end)
+    await close_call(db, call, "completed", "mock_outbound_answered" if call.mock_outbound else "mock_guided", end)
 
 
 @router.post("/calls", status_code=201)
@@ -172,7 +173,7 @@ async def incoming(request: Request, payload: Incoming):
 @router.get("/calls")
 async def recent_calls(request: Request):
     async with sessions(request)() as db:
-        rows = await db.scalars(select(Call).where(Call.organization_id == tenant(request), Call.mock_rate.is_not(None))
+        rows = await db.scalars(select(Call).where(Call.organization_id == tenant(request), Call.mock_rate.is_not(None), Call.mock_outbound.is_(False))
                                 .order_by(Call.created_at.desc(), Call.id).limit(25))
         return [call_status(row) for row in rows]
 
@@ -182,7 +183,7 @@ async def hangup(request: Request, call_id: UUID, failed: bool = False):
     room = None
     async with sessions(request).begin() as db:
         call = await db.scalar(select(Call).where(Call.id == call_id, Call.organization_id == tenant(request),
-                                                   Call.mock_rate.is_not(None)).with_for_update())
+                                                   Call.mock_rate.is_not(None), Call.mock_outbound.is_(False)).with_for_update())
         if call is None:
             raise HTTPException(404, "Mock call not found.")
         if call.status in OPEN:

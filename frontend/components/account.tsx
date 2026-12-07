@@ -67,7 +67,7 @@ export function Account({ mode = "login", complete }:
     {error && <p role="alert" className="dash-error">{error}</p>}
     {notice ? <p role="status">{notice}</p> : <form method="post" onSubmit={submit}>
       {mode === "signup" && <><label htmlFor="account-name">Name</label><input id="account-name" name="name" maxLength={120} />
-        <label htmlFor="account-org">Organization name</label><input id="account-org" name="organization_name" required maxLength={120} /></>}
+        <label htmlFor="account-org">Business name</label><input id="account-org" name="organization_name" required maxLength={120} /></>}
       {["login","signup","forgot"].includes(mode) && <><label htmlFor="account-email">Email</label>
         <input id="account-email" name="email" type="email" autoComplete="username" required /></>}
       {mode === "invite" && preview && !existing && <><label htmlFor="account-name">Name</label><input id="account-name" name="name" maxLength={120} /></>}

@@ -68,11 +68,11 @@ bash scripts/run.sh frontend
 
 On first setup, run `bash scripts/models.sh` after Ollama starts and before starting the agent. Allow around 2.3 GB for local models. Pass `OLLAMA_MODEL`, `WHISPER_MODEL`, or `PIPER_VOICE` to the model download script if you change them. The Ollama launcher binds to loopback and disables cloud inference.
 
-Open [Voice workspace](http://localhost:3000) to make a call. Choose **Start call**, then select **Allow recording** or **Continue without recording**. The choice is saved with the call. **Stop recording** ends capture immediately and starts saving the captured portion while the conversation continues. **End call** saves any recording still in progress. If a finalized upload fails, **Retry pending recording upload** can recover the private copy from the same browser profile. Open [Dashboard](http://localhost:3000/dashboard) and sign up or sign in with your account. For Cloud use, a LiveKit project URL and credentials can replace the local development values. Cloud verification is separate.
+Open [Developer / Test](http://localhost:3000/dashboard/developer) to make a call. Choose **Start call**, then select **Allow recording** or **Continue without recording**. The choice is saved with the call. **Stop recording** ends capture immediately and starts saving the captured portion while the conversation continues. **End call** saves any recording still in progress. If a finalized upload fails, **Retry pending recording upload** can recover the private copy from the same browser profile. Open [Dashboard](http://localhost:3000/dashboard) and sign up or sign in with your account.
 
 ## Phase 3 workspace
 
-- [Agent Studio](http://localhost:3000/dashboard/agents) lets you create, edit, duplicate, archive, and test agents or open their call history. Alex remains the public default. Sign in to select other active agents in the voice workspace. The Agent Studio test route can also call inactive drafts.
+- [Agent Studio](http://localhost:3000/dashboard/agents) lets you create, edit, duplicate, archive, and test agents or open their call history. Alex remains the default where configured. Sign in to use the available agents for your business. The Agent Studio test route can also call inactive drafts.
 - [Knowledge base](http://localhost:3000/dashboard/knowledge) accepts UTF-8 TXT, Markdown, PDFs with selectable text, and manually entered FAQs. Uploads are limited to 8 MiB, with additional page and extracted-text limits. Preview, replace, delete, and associate sources with agents from their detail page. An agent editor can also set its sources.
 - [Leads](http://localhost:3000/dashboard/leads) lists extracted leads with search, filters, sorting, and pagination. Open a lead to edit fields, set its status, add follow-up notes, and access associated calls and transcripts.
 
@@ -218,7 +218,7 @@ Phase 1 voice implementation references include the [LiveKit Ollama integration]
 
 ## Local accounts and migrated data
 
-New accounts can create an organization from [Sign up](http://localhost:3000/signup). Use synthetic addresses such as `owner@example.test`. The organization menu switches the active organization. Owners and admins manage invitations and member roles on the Organization page.
+New accounts can create a business from [Sign up](http://localhost:3000/signup). Use synthetic addresses such as `owner@example.test`. Sign-in uses the existing business membership and prefers the original default business when the account belongs to it. Organization, invitation, role, and tenant-switch APIs remain available for administrators.
 
 Before upgrading an existing database, stop CallPilot processes that write to it, make a private PostgreSQL dump, and confirm that `pg_restore -l` can read it. Run `.venv/bin/alembic -c backend/alembic.ini upgrade head` with the intended database configured. Phase 5A assigns existing data to the default organization and preserves existing recording files. Give the first local user access with `.venv/bin/python -m backend.app.bootstrap_owner --email owner@example.test`. The command prompts for a password and can only create the first owner. After that, owners can invite additional members.
 
@@ -238,7 +238,7 @@ Use the installed Python and frontend dependencies, local Ollama model, and, for
 
 ### Demo walkthrough
 
-1. Sign in with the synthetic credentials the launcher prints. Select **Moonfern Dental** or **Paper Kite Cycles** in the organization menu.
+1. Sign in with the synthetic credentials the launcher prints. The dashboard opens the demo account’s existing business. Open **Developer / Test** for the interview demo.
 2. Open **Interview demo** and **Run scripted interview** to populate a transcript, lead, and simulated cost. Try **Simulate no answer** to show a failed call with zero cost. For a live voice example, choose **Simulate incoming call**, allow microphone access, and select your recording preference.
 3. Open the call details or **Appointments** to show the business’s data. In **Integrations → Delivery history**, open a successful delivery to show its verified n8n receipt. Switch businesses to see the other tenant’s results.
 
@@ -247,3 +247,12 @@ The configurable simulation rate defaults to ₹0.38 per minute. The mock extens
 Normal startup reuses the current demo database, recordings, and n8n state. The explicit `--reset` option creates a separate generation and keeps the previous one. Logs and the private current-generation marker are stored under `.callpilot/interview-demo`.
 
 For optional database inspection, [Pgweb supports a loopback-only, read-only session](https://github.com/sosedoff/pgweb/wiki/Usage). Point it at the demo database printed by the launcher and use a PostgreSQL role with read-only grants for database-level enforcement. Database inspection is independent of the demo.
+
+
+## Simulated outbound campaigns
+
+Sign in to the [dashboard](http://localhost:3000/dashboard), choose a calling agent, and add four-digit mock contacts. Choose automatic scripted calls for a hands-free run or browser voice mode to join each waiting call as the recipient. Browser voice mode uses loopback LiveKit and offers the existing recording consent screen. Scripted calls generate a synthetic transcript and queue local workflows.
+
+Run the existing background worker to advance the queue. Pause holds queued work and allows an active call to finish. Stop cancels pending contacts and interrupts an active simulated call. The attempt limit includes the initial attempt. Repeatedly starting a campaign or adding the same extension keeps completed results and retry counts. To run another campaign, add fresh mock extensions.
+
+The migration adds campaign and contact tables without changing existing call records. Apply it to each local database you intend to use, including an existing interview demo database. Simulated outbound calls are labeled in call history. Outbound call events are limited to loopback integrations.

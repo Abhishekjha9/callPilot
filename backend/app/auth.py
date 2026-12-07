@@ -31,7 +31,7 @@ from sqlalchemy.exc import IntegrityError
 from .database import now
 from .lifecycle import sessions
 from .mailer import deliver
-from .models import Invitation, Membership, Organization, PasswordReset, User, UserSession
+from .models import DEFAULT_ORG_ID, Invitation, Membership, Organization, PasswordReset, User, UserSession
 from .security import ORIGIN, check_origin, digest
 
 COOKIE = "callpilot_session"
@@ -247,6 +247,8 @@ async def revoke_sessions(db, user_id: UUID, *, keep: UUID | None = None):
 
 async def first_organization(db, user: User) -> UUID | None:
     memberships = {m.organization_id: m for m in await db.scalars(select(Membership).where(Membership.user_id == user.id))}
+    if DEFAULT_ORG_ID in memberships:
+        return DEFAULT_ORG_ID
     if user.last_organization_id in memberships:
         return user.last_organization_id
     oldest = sorted(memberships.values(), key=lambda m: m.created_at)

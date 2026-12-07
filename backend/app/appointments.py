@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
 from .database import now
-from .lifecycle import sessions
+from .lifecycle import outbound_metadata, sessions
 from .models import (Agent, Appointment, AppointmentEvent, AvailabilityException, AvailabilityRule, Call,
                      PendingAction, SchedulingSettings, ToolExecution)
 from . import scheduling
@@ -263,7 +263,9 @@ async def cancel(request: Request, appointment_id: UUID, payload: CancelInput) -
         appointment.updated_at = now()
         db.add(AppointmentEvent(appointment_id=appointment.id, kind="cancelled", actor="dashboard",
                                 detail={"reason": payload.reason} if payload.reason else {}))
-        await emit(db, appointment.organization_id, "appointment.cancelled", appointment_payload(appointment) | {"reason": payload.reason or None})
+        call = await db.get(Call, appointment.call_id) if appointment.call_id else None
+        await emit(db, appointment.organization_id, "appointment.cancelled",
+                   appointment_payload(appointment) | {"reason": payload.reason or None} | outbound_metadata(call))
         await db.flush()
         return await detail_of(db, appointment_id, tenant(request))
 
@@ -323,8 +325,9 @@ async def reschedule(request: Request, appointment_id: UUID, payload: Reschedule
                                 detail={"replacement_id": str(replacement.id)}))
         db.add(AppointmentEvent(appointment_id=replacement.id, kind="booked", actor="dashboard",
                                 detail={"rescheduled_from_id": str(original.id)}))
+        call = await db.get(Call, original.call_id) if original.call_id else None
         await emit(db, original.organization_id, "appointment.rescheduled", appointment_payload(replacement) | {
-            "rescheduled_from_id": str(original.id)})
+            "rescheduled_from_id": str(original.id), **outbound_metadata(call)})
         await db.flush()
         return await detail_of(db, replacement.id, tenant(request))
 

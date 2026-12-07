@@ -1,5 +1,5 @@
-import { CallStudio } from "../components/call-studio";
+import { redirect } from "next/navigation";
 
 export default function Page() {
-  return <CallStudio />;
+  redirect("/dashboard");
 }

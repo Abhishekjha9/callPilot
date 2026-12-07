@@ -63,6 +63,10 @@ def allowed_hosts() -> set[str]:
     return {h.strip().lower() for h in os.getenv("INTEGRATION_ALLOWED_HOSTS", "127.0.0.1,localhost,::1").split(",") if h.strip()}
 
 
+def mock_destination_allowed(url: str, payload: dict) -> bool:
+    return not payload.get("mock_outbound") or urlsplit(url).hostname in {"127.0.0.1", "::1", "localhost"}
+
+
 def host_allowed(url: str) -> bool:
     return (urlsplit(url).hostname or "").lower() in allowed_hosts()
 
@@ -100,6 +104,8 @@ async def emit(db, organization_id: UUID, kind: str, payload: dict, *, only: UUI
     if only is not None:
         query = select(Integration).where(Integration.organization_id == organization_id, Integration.id == only)
     for integration in await db.scalars(query):
+        if not mock_destination_allowed(integration.url, payload):
+            continue
         if only is None and integration.workflow_template == "call-completed" and payload.get("status") != "completed":
             continue
         if only is not None or kind in integration.events:
@@ -144,7 +150,7 @@ async def send(client, store, integration, event, attempt) -> tuple[int | None, 
     """Return (status code, error, retryable)."""
     if not integration.active:
         return None, "integration_inactive", False
-    if not host_allowed(integration.url):
+    if not host_allowed(integration.url) or not mock_destination_allowed(integration.url, event.payload):
         return None, "host_not_allowed", False
     try:
         secrets = store.get(integration.id)

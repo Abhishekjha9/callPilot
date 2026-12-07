@@ -24,7 +24,7 @@ from .confirmation import classify
 from .integrations import emit
 from .database import now
 from .leads import emit_captured_lead, normalize, supported
-from .lifecycle import OPEN, sessions
+from .lifecycle import OPEN, outbound_metadata, sessions
 from .models import (Appointment, AppointmentEvent, AvailabilityException, AvailabilityRule, Call, Lead, LeadCall,
                      PendingAction, SchedulingSettings, ToolExecution, Transcript)
 from . import scheduling
@@ -335,7 +335,8 @@ async def confirm_appointment(db, call, payload: ConfirmInput, tools):
     db.add(AppointmentEvent(appointment_id=appointment.id, kind="booked", actor="voice_agent",
                             detail={"call_id": str(call.id), "action_id": str(action.id)}))
     action.status, action.resolved_at, action.appointment_id = "confirmed", now(), appointment.id
-    await emit(db, call.organization_id, "appointment.booked", appointment_payload(appointment))
+    await emit(db, call.organization_id, "appointment.booked",
+               appointment_payload(appointment) | outbound_metadata(call))
     return {"result": "confirmed", "appointment_id": str(appointment.id), "summary": action.summary}
 
 

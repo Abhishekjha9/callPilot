@@ -16,7 +16,8 @@ from .config import Settings
 from .database import now, open_database
 from .integrations import deliver_due, emit
 from .tools import expire_holds
-from .lifecycle import OPEN, close_call
+from .outbound import process_outbound
+from .lifecycle import OPEN, close_call, outbound_metadata
 from .leads import LeadDraft, save_extracted_lead
 from .organizations import record_usage
 from .models import Call, Recording, Summary, SummaryJob, Transcript
@@ -133,7 +134,7 @@ async def process_job(factory):
                 await record_usage(db, call.organization_id, "summary", 1, f"summary:{call_id}", call_id=call_id)
                 await emit(db, call.organization_id, "summary.ready", {
                     "call_id": str(call_id), "agent_id": str(call.agent_id), "outcome": result.outcome,
-                    "summary": result.summary, "follow_up_required": result.follow_up_required,
+                    "summary": result.summary, "follow_up_required": result.follow_up_required, **outbound_metadata(call),
                 })
             job.status, job.error = "ready", None
         elif defer:
@@ -215,6 +216,7 @@ async def run():
                 # Webhook delivery is network I/O only and never waits on live calls or the local model.
                 group.create_task(repeat(lambda: deliver_due(factory), 2))
                 group.create_task(repeat(lambda: expire_holds(factory), 15))
+                group.create_task(repeat(lambda: process_outbound(factory), 2))
                 log.info("Background worker ready")
     finally:
         await engine.dispose()

@@ -68,6 +68,8 @@ export type Call = {
   duration_seconds: number;
   status: string;
   disconnect_reason: string | null;
+  mock_outbound: boolean;
+  mock_number?: string | null;
   recording_status: string;
   recording_consent: "granted" | "declined" | "undecided";
   recording_stopped_at: string | null;
@@ -97,4 +99,9 @@ export function duration(seconds: number) {
 
 export function label(value: string | null) {
   return value?.replaceAll("_", " ") ?? "Waiting";
+}
+
+/** Every call is either simulated (mock telephony) or a browser test call; nothing dials a real phone network. */
+export function callChannel(call: Pick<Call, "mock_outbound" | "mock_number">) {
+  return call.mock_outbound ? "Simulated outbound" : call.mock_number ? "Simulated inbound" : "Browser test call";
 }

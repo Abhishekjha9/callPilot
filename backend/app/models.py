@@ -189,6 +189,7 @@ class Call(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     organization_id: Mapped[UUID] = tenant()
     agent_id: Mapped[UUID] = mapped_column(ForeignKey("agents.id"), index=True)
+    mock_outbound: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     mock_number: Mapped[str | None] = mapped_column(String(12))
     mock_rate: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
     agent_snapshot: Mapped[dict | None] = mapped_column(JSONB)
@@ -206,6 +207,48 @@ class Call(Base):
     recording_token_hash: Mapped[str | None] = mapped_column(String(64))
     tool_token_hash: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(default=now, index=True)
+
+
+class OutboundCampaign(Base):
+    __tablename__ = "outbound_campaigns"
+    __table_args__ = (
+        CheckConstraint("state IN ('draft','running','paused','stopped','completed')", name="ck_outbound_campaign_state"),
+        CheckConstraint("mode IN ('scripted','voice') AND max_attempts BETWEEN 1 AND 4", name="ck_outbound_campaign_settings"),
+        ForeignKeyConstraint(["organization_id", "agent_id"], ["agents.organization_id", "agents.id"],
+                             name="fk_outbound_campaign_agent_same_org"),
+    )
+    organization_id: Mapped[UUID] = mapped_column(ForeignKey("organizations.id"), primary_key=True)
+    agent_id: Mapped[UUID | None]
+    state: Mapped[str] = mapped_column(String(12), default="draft")
+    mode: Mapped[str] = mapped_column(String(10), default="scripted")
+    max_attempts: Mapped[int] = mapped_column(SmallInteger, default=2)
+
+
+class OutboundContact(Base):
+    __tablename__ = "outbound_contacts"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "extension"),
+        Index("ix_outbound_contact_queue", "organization_id", "state", "available_at", "created_at"),
+        Index("ux_outbound_contact_active", "organization_id", unique=True,
+              postgresql_where=text_sql("state IN ('waiting','in_progress')")),
+        CheckConstraint("extension ~ '^[0-9]{4}$' AND scenario IN ('answer','no_answer','retry_once')",
+                        name="ck_outbound_contact_simulation"),
+        CheckConstraint("state IN ('queued','retry','waiting','in_progress','completed','failed','cancelled') "
+                        "AND attempts BETWEEN 0 AND 4", name="ck_outbound_contact_state"),
+        ForeignKeyConstraint(["organization_id", "call_id"], ["calls.organization_id", "calls.id"],
+                             name="fk_outbound_contact_call_same_org"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(ForeignKey("outbound_campaigns.organization_id"))
+    extension: Mapped[str] = mapped_column(String(4))
+    name: Mapped[str] = mapped_column(String(100), default="")
+    scenario: Mapped[str] = mapped_column(String(12))
+    state: Mapped[str] = mapped_column(String(12), default="queued")
+    attempts: Mapped[int] = mapped_column(SmallInteger, default=0)
+    call_id: Mapped[UUID | None]
+    available_at: Mapped[datetime] = mapped_column(default=now)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    removed_at: Mapped[datetime | None]
 
 
 class Transcript(Base):
