@@ -1,8 +1,9 @@
 from datetime import date, datetime, time
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, text as text_sql
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, Computed, Date, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text, Time, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Computed, Date, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, Numeric, SmallInteger, String, Text, Time, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -163,6 +164,19 @@ class Agent(Base):
     updated_at: Mapped[datetime] = mapped_column(default=now, onupdate=now)
 
 
+class MockNumber(Base):
+    __tablename__ = "mock_numbers"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "number"),
+        ForeignKeyConstraint(["organization_id", "agent_id"], ["agents.organization_id", "agents.id"],
+                             name="fk_mock_numbers_agent_same_org"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
+    number: Mapped[str] = mapped_column(String(12))
+    agent_id: Mapped[UUID]
+
+
 class Call(Base):
     __tablename__ = "calls"
     __table_args__ = (
@@ -175,6 +189,8 @@ class Call(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     organization_id: Mapped[UUID] = tenant()
     agent_id: Mapped[UUID] = mapped_column(ForeignKey("agents.id"), index=True)
+    mock_number: Mapped[str | None] = mapped_column(String(12))
+    mock_rate: Mapped[Decimal | None] = mapped_column(Numeric(8, 4))
     agent_snapshot: Mapped[dict | None] = mapped_column(JSONB)
     livekit_room_name: Mapped[str] = mapped_column(String(100), unique=True)
     participant_identity: Mapped[str] = mapped_column(String(100), unique=True)

@@ -6,8 +6,9 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
-load_dotenv(ROOT / ".env")
-load_dotenv(ROOT.parent / ".env")
+if os.getenv("CALLPILOT_DEMO_ISOLATED") != "1":
+    load_dotenv(ROOT / ".env")
+    load_dotenv(ROOT.parent / ".env")
 
 
 @dataclass(frozen=True)

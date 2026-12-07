@@ -5,8 +5,9 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
-load_dotenv(ROOT / ".env")
-load_dotenv(ROOT.parent / ".env")
+if os.getenv("CALLPILOT_DEMO_ISOLATED") != "1":
+    load_dotenv(ROOT / ".env")
+    load_dotenv(ROOT.parent / ".env")
 
 OLLAMA_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")

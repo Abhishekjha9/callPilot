@@ -229,6 +229,6 @@ async def snapshot(db, agent_id, *, organization_id=None, testing=False):
 async def configuration(request: Request, room: str):
     async with sessions(request)() as db:
         call = await db.scalar(select(Call).where(Call.livekit_room_name == room))
-        if not call:
+        if not call or (call.mock_number is not None and call.ended_at is not None):
             raise HTTPException(404, "Unknown call.")
         return call.agent_snapshot or await snapshot(db, call.agent_id, testing=True)

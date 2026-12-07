@@ -8,6 +8,7 @@ import { Account, OrganizationControls, type Session } from "./account";
 import { ToolActivityPanel } from "./appointment-studio";
 
 const links = [
+  ...(process.env.NEXT_PUBLIC_CALLPILOT_DEMO === "1" ? [["/dashboard/demo", "Interview demo"]] : []),
   ["/dashboard", "Overview"], ["/dashboard/calls", "Calls"],
   ["/dashboard/analytics", "Analytics"], ["/dashboard/agents", "Agents"],
   ["/dashboard/knowledge", "Knowledge"], ["/dashboard/leads", "Leads"], ["/dashboard/appointments", "Appointments"],

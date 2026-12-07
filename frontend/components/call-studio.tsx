@@ -17,11 +17,13 @@ const callClock = () => performance.now();
 const waveform = [12, 20, 16, 30, 48, 62, 38, 72, 94, 62, 82, 112, 80, 58, 90, 72, 44, 62, 42, 26, 38, 22, 12];
 type Phase = "Idle" | "Connecting" | "Connected" | "Listening" | "Thinking" | "Speaking" | "Disconnected" | "Error";
 
-async function getSession(signal: AbortSignal, consent: boolean, organizationId: string, agentId?: string, test = false) {
-  const response = await fetch(apiUrl + "/api/livekit/token", {
+async function getSession(signal: AbortSignal, consent: boolean, organizationId: string, agentId?: string, test = false, mockNumber?: string) {
+  const path = mockNumber ? "/api/mock-telephony/calls" : "/api/livekit/token";
+  const response = await fetch(apiUrl + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CallPilot-Organization": organizationId },
-    body: JSON.stringify({ recording_consent: consent, agent_id: agentId, test }),
+    body: JSON.stringify(mockNumber ? { number: mockNumber, recording_consent: consent }
+      : { recording_consent: consent, agent_id: agentId, test }),
     credentials: "include",
     signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
     cache: "no-store",
@@ -48,9 +50,9 @@ function micError(error: unknown) {
 }
 
 type AgentChoice = { id: string; name: string; organization: string; active: boolean; archived_at: string | null; is_default: boolean };
-type StudioProps = { target?: AgentChoice; embedded?: boolean };
+type StudioProps = { target?: AgentChoice; embedded?: boolean; mockNumber?: string };
 
-export function CallStudio({ target, embedded = false }: StudioProps) {
+export function CallStudio({ target, embedded = false, mockNumber }: StudioProps) {
   const session = useResource<Session>("/auth/me");
   const [requested, setRequested] = useState(0);
   const current = session.data;
@@ -60,7 +62,7 @@ export function CallStudio({ target, embedded = false }: StudioProps) {
       : <p role="status">{session.error ?? "Loading the voice workspace…"}</p>}
   </section>;
   return <RoomSession key={current.user.id + ":" + current.organization.id + ":" + requested}
-    userId={current.user.id} organizationId={current.organization.id} target={target} embedded={embedded}
+    userId={current.user.id} organizationId={current.organization.id} target={target} embedded={embedded} mockNumber={mockNumber}
     onNewSession={() => setRequested(requested + 1)} />;
 }
 
@@ -92,7 +94,7 @@ function RoomSession(options: RoomOptions) {
   return <RoomContext.Provider value={room}><Studio room={room} {...options} /></RoomContext.Provider>;
 }
 
-function Studio({ room, onNewSession, target, embedded, userId, organizationId }: RoomOptions & { room: Room }) {
+function Studio({ room, onNewSession, target, embedded, userId, organizationId, mockNumber }: RoomOptions & { room: Room }) {
   const catalog = useResource<AgentChoice[]>("/agents");
   const [selection, setSelection] = useState("");
   const [callPersona, setCallPersona] = useState<{ name: string; organization: string }>();
@@ -116,6 +118,7 @@ function Studio({ room, onNewSession, target, embedded, userId, organizationId }
     recorder: ReturnType<typeof prepareRecording>; callId?: string; token?: string;
   } | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const mockCall = useRef<string | undefined>(undefined);
   const { isMicrophoneEnabled, localParticipant } = useLocalParticipant();
   const connection = useConnectionState();
   const { state, agentAttributes } = useVoiceAssistant();
@@ -241,8 +244,9 @@ function Studio({ room, onNewSession, target, embedded, userId, organizationId }
     let step: "token" | "room" | "mic" = "token";
     try {
       if (consent) capture.current = { recorder: prepareRecording(room, () => setCaptureStatus("Recording"), () => { void finishRecording(false); }) };
-      const session = await getSession(controller.signal, consent, organizationId, chosen?.id, Boolean(target));
-      if (controller.signal.aborted) return;
+      const session = await getSession(controller.signal, consent, organizationId, chosen?.id, Boolean(target), mockNumber);
+      if (mockNumber) mockCall.current = session.callId;
+      if (controller.signal.aborted) { await closeMockCall(); return; }
       setCallPersona(session.persona);
       if (capture.current) {
         capture.current.callId = session.callId;
@@ -275,7 +279,18 @@ function Studio({ room, onNewSession, target, embedded, userId, organizationId }
         : "The call service could not be reached. Check that the backend is running.");
       await finishRecording(false);
       await room.disconnect();
+      await closeMockCall(true);
     }
+  }
+
+  async function closeMockCall(failed = false) {
+    if (!mockCall.current) return;
+    const path = "/api/mock-telephony/calls/" + mockCall.current + "/hangup?failed=" + failed;
+    mockCall.current = undefined;
+    await fetch(apiUrl + path, {
+      method: "POST", credentials: "include", signal: AbortSignal.timeout(4000),
+      headers: { "X-CallPilot-Organization": organizationId },
+    }).catch(() => {});
   }
 
   async function end() {
@@ -285,7 +300,7 @@ function Studio({ room, onNewSession, target, embedded, userId, organizationId }
     setFailure("");
     const saving = finishRecording(true);
     await room.disconnect();
-    await saving;
+    await Promise.all([saving, closeMockCall()]);
   }
 
   async function finishRecording(keep: boolean, stopped = false) {
@@ -362,7 +377,7 @@ function Studio({ room, onNewSession, target, embedded, userId, organizationId }
       </header>}
       {settings && <Settings />}
       <div className="intro">
-        <h1>{embedded ? "Test " + persona.name : "Voice workspace"}</h1>
+        <h1>{mockNumber ? "Mock line " + mockNumber : embedded ? "Test " + persona.name : "Voice workspace"}</h1>
         <p>Talk with {persona.name}, the AI assistant for {persona.organization}.</p>
         {phase === "Idle" && !showConsent && !target && selectable.length > 1 &&
           <label className="workspace-agent">Agent
@@ -388,7 +403,7 @@ function Studio({ room, onNewSession, target, embedded, userId, organizationId }
           </div>
           <div className="controls">
             {phase === "Idle" && !showConsent && (chosen
-              ? <button className="primary" onClick={() => setShowConsent(true)}>Start call</button>
+              ? <button className="primary" onClick={() => setShowConsent(true)}>{mockNumber ? "Simulate incoming call" : "Start call"}</button>
               : <Link className="secondary" href="/dashboard/agents">View agents</Link>)}
             {active && captureStatus === "Recording" && <button className="secondary" onClick={() => void finishRecording(true, true)}>Stop recording</button>}
             {active && <>

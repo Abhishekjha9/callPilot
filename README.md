@@ -227,3 +227,13 @@ Invitation and reset messages stay in the local outbox. Use `.venv/bin/python -m
 ## Local automation with n8n
 
 The Integrations page manages tenant-scoped workflows for leads, booked and cancelled appointments, completed calls, and ready summaries. See [local n8n setup and workflow import](automation/README.md).
+
+## Interview demo and mock telephony
+
+Start the demo from the repository root with `.venv/bin/python scripts/demo.py`. It uses the existing local PostgreSQL instance on port 55432 and requires the installed Python and frontend dependencies, LiveKit, Ollama, cached voice and language models, and local n8n. Set `CALLPILOT_N8N_BIN` if the n8n executable is outside your PATH. The launcher never installs dependencies or downloads models. `--guided-only` skips LiveKit and the voice agent.
+
+Open the URL printed by the launcher and sign in with its synthetic credentials. Switch between **Moonfern Dental** and **Paper Kite Cycles** in the organization menu. Each business has a mock extension, an agent with local knowledge, an example appointment, and published n8n workflows. The interview page can connect a mock inbound call to the microphone, run a labeled scripted call, or simulate no answer. Call details use the existing recording, transcript and summary pages. Use the Integrations page to see verified workflow executions.
+
+The simulated rate starts at ₹0.38 per minute and can be set using `CALLPILOT_MOCK_INR_PER_MINUTE`. Each call keeps its starting rate and bills nothing. Mock extensions accept four digits and use loopback media only.
+
+Run `.venv/bin/python scripts/demo.py --reset` for a clean generation. Reset creates another isolated PostgreSQL database and storage directory. Previous demo generations and the regular CallPilot database stay intact. Stop the launcher with Ctrl+C. The demo uses ports 13000, 18080, 15678–15679, 17880–17882, and 11435. Logs and the private current-generation marker live under `.callpilot/interview-demo`.
