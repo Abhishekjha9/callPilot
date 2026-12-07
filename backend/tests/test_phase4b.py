@@ -61,6 +61,7 @@ class WorkflowTests(unittest.TestCase):
             "DATABASE_URL": url, "LIVEKIT_URL": "ws://127.0.0.1:7880", "LIVEKIT_API_KEY": "flow-key",
             "LIVEKIT_API_SECRET": "flow-secret-with-sufficient-length", "CALLPILOT_SERVICE_KEY": "flow-service",
             "DASHBOARD_KEY": "flow-dashboard", "CALLPILOT_SECRET_FILE": str(self.secret_file),
+            "CALLPILOT_SECRETS_KEY_FILE": str(Path(self.secrets_dir.name) / "keys" / "secrets.key"),
             "INTEGRATION_ALLOWED_HOSTS": "127.0.0.1,localhost",
         })
         env.start()
@@ -127,6 +128,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.secret_file.stat().st_mode), 0o600)
         stored = self.run_db(lambda factory: self._raw_rows(factory))
         self.assertNotIn(created["signing_secret"], stored)
+        at_rest = self.secret_file.read_text()  # sealed: no secret appears in the store file
+        for secret in (created["signing_secret"], created["inbound_secret"], "synthetic-bearer-token"):
+            self.assertNotIn(secret, at_rest)
 
         call_id = self.end_call()
         self.assertEqual(self.deliver(), 1)

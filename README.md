@@ -104,6 +104,17 @@ The voice menu lists installed English Piper model and configuration pairs. To i
 - `GET /api/leads`, `GET /api/leads/{id}`, `PUT /api/leads/{id}`, and `GET /api/leads/{id}/calls`.
 - `POST /api/internal/calls/{room}/events`, `GET /api/internal/calls/{room}/configuration`, and `POST /api/internal/calls/{room}/knowledge` require the service key. The dashboard session protects management endpoints and browser calls to non-default agents.
 
+## Phase 4 operations
+
+- **Slot holds.** A booking proposal holds its slot until it expires, which defaults to 120 seconds. PostgreSQL enforces this with `ex_pending_actions_no_overlap`, and confirmed bookings with `ex_appointments_no_overlap`. Proposals, confirmations and reschedules for one agent take a per-agent advisory lock, so checking and writing a slot is atomic. The worker marks lapsed holds as expired every 15 seconds.
+- **Integration secrets** are encrypted with AES-256-GCM in `.callpilot/integration-secrets.json`. The key is kept outside the project in `~/.config/callpilot/secrets.key` (mode 600), or it can be injected as `CALLPILOT_SECRETS_KEY`, a base64url-encoded 32-byte value. Set `CALLPILOT_SECRETS_KEY_FILE` to move the key file. Back up the key separately from the data: without it, the stored secrets cannot be read. Manage keys with `.venv/bin/python -m backend.app.secretbox status|migrate|rotate-key|prune`. These commands print counts and key ids only.
+- **One recording directory per database.** The worker deletes unreferenced recordings only in a directory its own database has claimed, which is recorded in `.callpilot-owner`. When you run the backend or worker against any other database, also set `RECORDING_DIR`, `CALLPILOT_SECRET_FILE` and `CALLPILOT_SECRETS_KEY_FILE` to separate paths.
+- **Live voice check.** This runs without a browser and needs all services running. Pass an agent that has scheduling tools enabled:
+  ```bash
+  HF_HOME=voice-agent/models/huggingface .venv/bin/python scripts/voice_e2e.py --agent-id <uuid> --script booking decline interrupt
+  ```
+  A synthetic caller speaks through LiveKit, and the agent's audio is transcribed so you can check it. The script creates real calls and appointments, so run it against a test database.
+
 ## Verify
 
 ```bash

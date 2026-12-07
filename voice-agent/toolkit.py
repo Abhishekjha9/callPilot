@@ -48,7 +48,7 @@ class Turn:
 
     @property
     def speak(self) -> str | None:
-        return " ".join(self.lines) or None
+        return speakable(" ".join(self.lines)) or None
 
 
 def idempotency_key(kind: str, message_id: str | None) -> str:
@@ -58,6 +58,13 @@ def idempotency_key(kind: str, message_id: str | None) -> str:
 
 def spoken_day(day: date) -> str:
     return f"{day:%A}, {day:%B} {day.day}"
+
+
+def speakable(text: str) -> str:
+    """Make clock times and zone names read naturally by text-to-speech ("9:00 AM" -> "9 AM",
+    "Asia/Kolkata" -> "Kolkata"). Piper otherwise says "nine zero zero" and "Asia slash Kolkata"."""
+    text = re.sub(r"\b(\d{1,2}):00\s?([AP]M)\b", r"\1 \2", text)
+    return re.sub(r"\b(?:[A-Z][A-Za-z]+/)+([A-Z][A-Za-z_]+)\b", lambda m: m.group(1).replace("_", " "), text)
 
 
 def spoken_list(items: list[str]) -> str:

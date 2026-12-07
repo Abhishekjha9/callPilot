@@ -10,11 +10,13 @@ from aiohttp import ClientTimeout
 import httpx
 from livekit import api
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy.exc import DBAPIError
 
 from .config import Settings
 from .database import now, open_database
 from .integrations import deliver_due
+from .tools import expire_holds
 from .lifecycle import OPEN, close_call
 from .leads import LeadDraft, save_extracted_lead
 from .models import Call, Recording, Summary, SummaryJob, Transcript
@@ -200,9 +202,27 @@ async def maintain_recordings(factory, sweep=False):
     if sweep and store.root.is_dir():
         async with factory() as db:
             keys = set(await db.scalars(select(Recording.storage_path).where(Recording.storage_path.is_not(None))))
+            identity = await database_identity(db)
+        if not await asyncio.to_thread(store.may_sweep, identity, keys):
+            log.warning("Skipping the recording orphan sweep: %s belongs to another database or holds files this "
+                        "database does not reference. Set RECORDING_DIR per database.", store.root)
+            return
         for path in store.root.iterdir():
+            if path.name == store.OWNER:
+                continue
             if path.is_file() and path.name not in keys and path.stat().st_mtime < (now() - timedelta(hours=1)).timestamp():
                 await asyncio.to_thread(store.delete, path.name)
+
+
+async def database_identity(db) -> str:
+    """Stable identity of the connected database: cluster system identifier (when readable) plus database name."""
+    name = await db.scalar(text("SELECT current_database()"))
+    try:
+        async with db.begin_nested():
+            system = await db.scalar(text("SELECT system_identifier::text FROM pg_control_system()"))
+    except DBAPIError:
+        system = await db.scalar(text("SELECT inet_server_port()::text"))
+    return f"{system}:{name}"
 
 
 async def repeat(action, delay):
@@ -227,6 +247,7 @@ async def run():
                 group.create_task(repeat(lambda: maintain_recordings(factory, sweep=True), 30))
                 # Webhook delivery is network I/O only and never waits on live calls or the local model.
                 group.create_task(repeat(lambda: deliver_due(factory), 2))
+                group.create_task(repeat(lambda: expire_holds(factory), 15))
     finally:
         await engine.dispose()
 

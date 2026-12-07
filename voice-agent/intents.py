@@ -22,6 +22,10 @@ BOOKING = re.compile(r"\b(book|reserve|schedule|i'?d like|i would like|i want|le
                      r"put me|sign me up|works for me|that works|i'?ll take)\b")
 NAME = re.compile(r"\b(?:my name is|my name's|this is|i am called|call me)\s+([A-Za-z][A-Za-z'\-]+(?:\s+[A-Za-z][A-Za-z'\-]+){0,2})",
                   re.IGNORECASE)
+# "I'm Sam Rivera": only capitalized words count here, so "I'm looking for..." or "I am free" never become a name.
+INTRODUCTION = re.compile(r"\b(?i:i'm|i am)\s+([A-Z][a-z'\-]+(?:\s+[A-Z][a-z'\-]+){0,2})\b")
+NOT_NAMES = {"Free", "Available", "Calling", "Looking", "Interested", "Fine", "Good", "Busy", "Sorry", "Not", "Here",
+             "Just", "Trying", "Wondering", "Okay", "Ok", "Sure", "Afraid", "Happy", "Glad", "Also", "Still"}
 NAME_STOP = {"and", "from", "with", "calling", "here", "i", "my", "the", "a", "an", "at", "on", "for", "to", "please"}
 SPOKEN_EMAIL = re.compile(r"([A-Za-z0-9._%+\-]+)\s+at\s+([A-Za-z0-9\-]+(?:\s+dot\s+[A-Za-z0-9\-]+)+)", re.I)
 EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
@@ -120,7 +124,10 @@ def parse_time(text: str) -> time | None:
 
 def parse_contact(text: str) -> dict:
     found = {}
-    if match := NAME.search(text):
+    match = NAME.search(text)
+    if match is None and (intro := INTRODUCTION.search(text)) and intro.group(1).split()[0] not in NOT_NAMES:
+        match = intro
+    if match:
         words = []
         for word in match.group(1).split():
             if word.casefold() in NAME_STOP:

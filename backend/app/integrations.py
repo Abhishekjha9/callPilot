@@ -13,10 +13,8 @@ import json
 import logging
 import os
 import random
-import stat
 import time as clock
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from secrets import token_urlsafe
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -28,7 +26,7 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from .config import ROOT
+from .secretbox import KeyUnavailable, SecretCorrupted, SecretStore
 from .database import now
 from .lifecycle import sessions
 from .models import Delivery, DeliveryAttempt, InboundReceipt, Integration, IntegrationEvent
@@ -50,47 +48,8 @@ inbound = APIRouter(prefix="/api/webhooks")
 
 # --- Credentials ---------------------------------------------------------------------------------------------
 
-class CredentialStore:
-    """Integration secrets kept outside PostgreSQL in an owner-only file (mode 0600) under .callpilot/.
-
-    The database and API only ever hold short hints. This store is the single place to swap in encrypted storage
-    (for example the macOS Keychain or Fernet) without touching callers.
-    """
-
-    def __init__(self, path: Path | None = None):
-        self.path = Path(path or os.getenv("CALLPILOT_SECRET_FILE") or ROOT.parent / ".callpilot" / "integration-secrets.json")
-
-    def _read(self) -> dict:
-        try:
-            return json.loads(self.path.read_text())
-        except FileNotFoundError:
-            return {}
-
-    def get(self, integration_id) -> dict:
-        return self._read().get(str(integration_id), {})
-
-    def put(self, integration_id, **values):
-        data = self._read()
-        record = data.get(str(integration_id), {})
-        record.update({key: value for key, value in values.items() if value is not None})
-        for key in [key for key, value in values.items() if value == ""]:
-            record.pop(key, None)
-        data[str(integration_id)] = record
-        self._write(data)
-
-    def delete(self, integration_id):
-        data = self._read()
-        if data.pop(str(integration_id), None) is not None:
-            self._write(data)
-
-    def _write(self, data):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temporary = self.path.with_suffix(".tmp")
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
-        with os.fdopen(descriptor, "w") as handle:
-            json.dump(data, handle)
-        os.replace(temporary, self.path)
-        os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
+# Secrets are sealed with AES-256-GCM. The keys are kept apart from the ciphertext (see secretbox.py).
+CredentialStore = SecretStore
 
 
 def hint(secret: str | None) -> str | None:
@@ -175,7 +134,12 @@ async def send(client, store, integration, event, attempt) -> tuple[int | None, 
         return None, "integration_inactive", False
     if not host_allowed(integration.url):
         return None, "host_not_allowed", False
-    secrets = store.get(integration.id)
+    try:
+        secrets = store.get(integration.id)
+    except KeyUnavailable:
+        return None, "credential_key_unavailable", True  # an operator can restore the key; do not dead-letter
+    except SecretCorrupted:
+        return None, "credential_invalid", False
     if not secrets.get("signing"):
         return None, "credential_missing", False
     body = json.dumps(envelope(integration, event), separators=(",", ":"), default=str).encode()

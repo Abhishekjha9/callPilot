@@ -104,7 +104,7 @@ class ConversationTests(unittest.TestCase):
             "Yes, that's correct.",
         ])
         self.assertIsNone(turns[0].speak)
-        self.assertIn("I have 9:00 AM, 9:30 AM or 10:00 AM free", turns[1].speak)
+        self.assertIn("I have 9 AM, 9:30 AM or 10 AM free, New York time", turns[1].speak)
         self.assertTrue(turns[2].speak.startswith("Just to confirm, I can book a 30-minute appointment on"))
         self.assertIn(f"{self.tomorrow} at 10:30 AM", turns[2].speak)
         self.assertIn("for Maya Chen", turns[2].speak)
@@ -120,8 +120,8 @@ class ConversationTests(unittest.TestCase):
             "No, make it 3 pm instead",
             "No.",
         ])
-        self.assertIn("2:00 PM", turns[0].speak)
-        self.assertIn("3:00 PM", turns[1].speak)  # an unclear reply that names a new time becomes a new proposal
+        self.assertIn(" at 2 PM E", turns[0].speak)
+        self.assertIn(" at 3 PM E", turns[1].speak)  # an unclear reply that names a new time becomes a new proposal
         self.assertTrue(turns[2].speak.startswith("No problem, I haven't booked that."))
         booked = [a for a in self.client.get("/api/appointments?scope=all").json()["items"] if a["call_id"] == self.call_id]
         self.assertEqual(booked, [])

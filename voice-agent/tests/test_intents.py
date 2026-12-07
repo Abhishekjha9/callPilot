@@ -51,7 +51,20 @@ class IntentTests(unittest.TestCase):
         self.assertEqual(parse_contact("email me at asha.rao at example dot com")["email"], "asha.rao@example.com")
         self.assertEqual(parse_contact("It's ravi@example.org."), {"email": "ravi@example.org"})
         self.assertEqual(parse_contact("Book December 9"), {})
+        self.assertEqual(parse_contact("Hi, I'm Sam Rivera. Please book tomorrow at three PM."), {"name": "Sam Rivera"})
+        self.assertEqual(parse_contact("I am Priya"), {"name": "Priya"})
+        for text in ("I'm looking for a checkup", "I'm Free on Tuesday", "i'm not sure", "I am Calling about a visit"):
+            self.assertNotIn("name", parse_contact(text), text)
         self.assertEqual(parse_contact("Book on 2026-12-09"), {})
+
+
+class SpeechTests(unittest.TestCase):
+    def test_speakable_times_and_zones(self):
+        from toolkit import speakable
+        self.assertEqual(speakable("I have 9:00 AM, 9:30 AM or 12:00 PM free, Asia/Kolkata time."),
+                         "I have 9 AM, 9:30 AM or 12 PM free, Kolkata time.")
+        self.assertEqual(speakable("America/Argentina/Buenos_Aires"), "Buenos Aires")
+        self.assertEqual(speakable("December 8 at 10:30 AM IST"), "December 8 at 10:30 AM IST")
 
 
 if __name__ == "__main__":

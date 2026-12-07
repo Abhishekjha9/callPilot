@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from .confirmation import classify
@@ -128,6 +128,25 @@ async def busy_intervals(db, agent_id, start, end, *, exclude_call=None, exclude
     return [tuple(row) for row in (await db.execute(booked)).all()] + [tuple(row) for row in (await db.execute(held)).all()]
 
 
+async def lock_schedule(db, agent_id):
+    """Serialize slot checks and writes for one agent until the transaction ends (bookings, holds, reschedules)."""
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"schedule:{agent_id}"})
+
+
+async def release_expired_holds(db, agent_id=None):
+    """Mark lapsed holds expired so the hold exclusion constraint only ever covers live holds."""
+    query = update(PendingAction).where(PendingAction.status == "pending", PendingAction.expires_at <= now())
+    if agent_id is not None:
+        query = query.where(PendingAction.agent_id == agent_id)
+    result = await db.execute(query.values(status="expired", resolved_at=now()))
+    return result.rowcount or 0
+
+
+async def expire_holds(factory):
+    async with factory.begin() as db:
+        return await release_expired_holds(db)
+
+
 async def free_slots(db, agent_id, day, settings, rules, exceptions, **exclude):
     start, end = scheduling.day_bounds(day, settings)
     busy = await busy_intervals(db, agent_id, start, end, **exclude)
@@ -212,6 +231,8 @@ async def propose_appointment(db, call, payload: ProposeInput, key):
     start = scheduling.local_to_utc(payload.date, payload.time, scheduling.zone(settings.timezone))
     if start is None:
         raise ToolError(422, "nonexistent_local_time", "That time does not exist on that date because of a clock change.")
+    await lock_schedule(db, call.agent_id)
+    await release_expired_holds(db, call.agent_id)
     available = await free_slots(db, call.agent_id, payload.date, settings, rules, exceptions, exclude_call=call.id)
     match = next((slot for slot in available if slot[0] == start), None)
     if match is None:
@@ -222,6 +243,7 @@ async def propose_appointment(db, call, payload: ProposeInput, key):
     for previous in await db.scalars(select(PendingAction).where(
             PendingAction.call_id == call.id, PendingAction.status == "pending").with_for_update()):
         previous.status, previous.resolved_at = "superseded", now()
+    await db.flush()  # release this caller's earlier hold before the new one is checked by the hold constraint
     when = scheduling.describe(start, settings)
     who = f" for {contact['name']}" if contact.get("name") else ""
     summary = f"a {settings.duration_minutes}-minute appointment on {when}{who}"
@@ -231,8 +253,15 @@ async def propose_appointment(db, call, payload: ProposeInput, key):
         payload={"timezone": settings.timezone, "local_date": payload.date.isoformat(),
                  "local_time": payload.time.strftime("%H:%M"), "notes": payload.notes, **contact},
     )
-    db.add(action)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(action)
+            await db.flush()
+    except IntegrityError as error:
+        if "ex_pending_actions_no_overlap" not in str(error.orig):
+            raise
+        raise ToolError(409, "slot_unavailable", "That time is not available.", timezone=settings.timezone,
+                        alternatives=[]) from None
     return {"action_id": str(action.id), "summary": summary, "expires_at": action.expires_at.isoformat(),
             "read_back": f"Just to confirm, I can book {summary}. Should I book it? Please say yes or no.",
             "contact": sorted(contact)}
@@ -281,6 +310,7 @@ async def confirm_appointment(db, call, payload: ConfirmInput, tools):
                 "read_back": f"Sorry, I need a clear yes or no. Should I book {action.summary}?"}
 
     _, settings, rules, exceptions = await load_settings(db, call.agent_id)
+    await lock_schedule(db, call.agent_id)
     day = date.fromisoformat(action.payload["local_date"])
     available = await free_slots(db, call.agent_id, day, settings, rules, exceptions, exclude_call=call.id)
     if not any(start == action.starts_at for start, _ in available):

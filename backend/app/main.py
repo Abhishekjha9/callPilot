@@ -5,6 +5,7 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from livekit import api
 from pydantic import BaseModel, StrictBool
@@ -21,6 +22,7 @@ from .recordings import router as recording_router
 from .appointments import router as appointment_router
 from .tools import router as tool_router
 from .integrations import inbound as inbound_router, router as integration_router
+from .secretbox import KeyUnavailable, SecretCorrupted
 from .security import ORIGIN, check_origin, dashboard_required, digest
 
 AGENT_NAME = "callpilot-alex"
@@ -42,6 +44,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="CallPilot AI", lifespan=lifespan)
+
+
+@app.exception_handler(KeyUnavailable)
+@app.exception_handler(SecretCorrupted)
+async def secrets_unavailable(request: Request, error: Exception):
+    logging.getLogger("callpilot.secrets").error("Integration secrets are unavailable: %s", error)
+    return JSONResponse({"detail": "Integration secrets are unavailable. Check the secrets key configuration."}, 503)
 app.add_middleware(CORSMiddleware, allow_origins=[ORIGIN], allow_methods=["GET", "POST", "PUT", "DELETE"],
                    allow_headers=["Authorization", "Content-Type", "X-Recording-Duration", "Idempotency-Key"], allow_credentials=True)
 

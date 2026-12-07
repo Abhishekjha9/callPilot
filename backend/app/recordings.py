@@ -45,6 +45,28 @@ class LocalRecordingStorage:
     def delete(self, key):
         self.path(key).unlink(missing_ok=True)
 
+    OWNER = ".callpilot-owner"
+
+    def may_sweep(self, identity: str, referenced: set[str]) -> bool:
+        """Only the database that owns this directory may delete unreferenced files in it.
+
+        A worker pointed at another database (for example a test database sharing the default RECORDING_DIR)
+        would otherwise see every real recording as an orphan. The first sweep claims the directory only if
+        every file in it is referenced by its own database; a directory with unknown files is never claimed.
+        """
+        marker = self.root / self.OWNER
+        try:
+            return marker.read_text().strip() == identity
+        except FileNotFoundError:
+            pass
+        files = [path for path in self.root.iterdir() if path.is_file() and path.name != self.OWNER]
+        if any(path.name not in referenced for path in files):
+            return False
+        descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(identity + "\n")
+        return True
+
 
 def retention_days():
     return max(1, int(os.getenv("RECORDING_RETENTION_DAYS", "30")))

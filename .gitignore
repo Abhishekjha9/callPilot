@@ -19,3 +19,4 @@ voice-agent/models/
 *.key
 .pytest_cache/
 coverage/
+voice-e2e-results.json

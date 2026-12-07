@@ -15,7 +15,7 @@ from .models import (Agent, Appointment, AppointmentEvent, AvailabilityException
 from . import scheduling
 from .integrations import emit
 from .security import check_origin, dashboard_required
-from .tools import appointment_payload, free_slots, load_settings, slot_view, ToolError
+from .tools import appointment_payload, free_slots, load_settings, lock_schedule, slot_view, ToolError
 
 router = APIRouter(prefix="/api", dependencies=[Depends(dashboard_required)])
 
@@ -290,6 +290,7 @@ async def reschedule(request: Request, appointment_id: UUID, payload: Reschedule
         start = scheduling.local_to_utc(payload.date, payload.time, scheduling.zone(settings.timezone))
         if start is None:
             raise HTTPException(422, "That time does not exist on that date because of a clock change.")
+        await lock_schedule(db, original.agent_id)
         available = await free_slots(db, original.agent_id, payload.date, settings, rules, exceptions,
                                      exclude_appointment=original.id)
         match = next((slot for slot in available if slot[0] == start), None)
