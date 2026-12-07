@@ -215,6 +215,7 @@ async def run():
                 # Webhook delivery is network I/O only and never waits on live calls or the local model.
                 group.create_task(repeat(lambda: deliver_due(factory), 2))
                 group.create_task(repeat(lambda: expire_holds(factory), 15))
+                log.info("Background worker ready")
     finally:
         await engine.dispose()
 

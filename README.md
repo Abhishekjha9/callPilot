@@ -230,10 +230,20 @@ The Integrations page manages tenant-scoped workflows for leads, booked and canc
 
 ## Interview demo and mock telephony
 
-Start the demo from the repository root with `.venv/bin/python scripts/demo.py`. It uses the existing local PostgreSQL instance on port 55432 and requires the installed Python and frontend dependencies, LiveKit, Ollama, cached voice and language models, and local n8n. Set `CALLPILOT_N8N_BIN` if the n8n executable is outside your PATH. The launcher never installs dependencies or downloads models. `--guided-only` skips LiveKit and the voice agent.
+Start from the repository root with `.venv/bin/python scripts/demo.py`. Add `--open` to open the dashboard once the services are ready. The launcher prints the dashboard, n8n editor, and API docs URLs, along with the synthetic login and log directory.
 
-Open the URL printed by the launcher and sign in with its synthetic credentials. Switch between **Moonfern Dental** and **Paper Kite Cycles** in the organization menu. Each business has a mock extension, an agent with local knowledge, an example appointment, and published n8n workflows. The interview page can connect a mock inbound call to the microphone, run a labeled scripted call, or simulate no answer. Call details use the existing recording, transcript and summary pages. Use the Integrations page to see verified workflow executions.
+The demo checks the existing PostgreSQL server on loopback port 55432 and leaves it running on shutdown. It starts its own loopback backend, n8n, Ollama, frontend, and background worker. Full voice mode also starts LiveKit and checks that the voice agent registers. Use `--guided-only` to skip LiveKit and the voice agent. Run with Ctrl+C to stop the demo services. If startup fails, the launcher stops its own processes and reports the service log.
 
-The simulated rate starts at ₹0.38 per minute and can be set using `CALLPILOT_MOCK_INR_PER_MINUTE`. Each call keeps its starting rate and bills nothing. Mock extensions accept four digits and use loopback media only.
+Use the installed Python and frontend dependencies, local Ollama model, and, for voice mode, cached Piper and Whisper models. Use an existing Node installation of n8n through PATH, `--n8n-bin PATH`, or `CALLPILOT_N8N_BIN`. Existing executable links in `.callpilot/interview-demo/bin` can supply n8n and its Node runtime without changing the global PATH. The launcher never installs dependencies or downloads models.
 
-Run `.venv/bin/python scripts/demo.py --reset` for a clean generation. Reset creates another isolated PostgreSQL database and storage directory. Previous demo generations and the regular CallPilot database stay intact. Stop the launcher with Ctrl+C. The demo uses ports 13000, 18080, 15678–15679, 17880–17882, and 11435. Logs and the private current-generation marker live under `.callpilot/interview-demo`.
+### Demo walkthrough
+
+1. Sign in with the synthetic credentials the launcher prints. Select **Moonfern Dental** or **Paper Kite Cycles** in the organization menu.
+2. Open **Interview demo** and **Run scripted interview** to populate a transcript, lead, and simulated cost. Try **Simulate no answer** to show a failed call with zero cost. For a live voice example, choose **Simulate incoming call**, allow microphone access, and select your recording preference.
+3. Open the call details or **Appointments** to show the business’s data. In **Integrations → Delivery history**, open a successful delivery to show its verified n8n receipt. Switch businesses to see the other tenant’s results.
+
+The configurable simulation rate defaults to ₹0.38 per minute. The mock extensions use loopback media and generate no billable calls.
+
+Normal startup reuses the current demo database, recordings, and n8n state. The explicit `--reset` option creates a separate generation and keeps the previous one. Logs and the private current-generation marker are stored under `.callpilot/interview-demo`.
+
+For optional database inspection, [Pgweb supports a loopback-only, read-only session](https://github.com/sosedoff/pgweb/wiki/Usage). Point it at the demo database printed by the launcher and use a PostgreSQL role with read-only grants for database-level enforcement. Database inspection is independent of the demo.

@@ -17,3 +17,5 @@ The mock destinations write one receipt per delivery in PostgreSQL. n8n forwards
 For Docker Desktop, workflows call `http://host.docker.internal:8000` by default. To use a different local backend port or run n8n directly with Node, set `CALLPILOT_N8N_RECEIVER_ORIGIN` before downloading the template. For Node on the same host, use `http://127.0.0.1:8000`. To publish n8n on another local port, set `CALLPILOT_N8N_PORT` for Compose and `CALLPILOT_N8N_ORIGIN` for CallPilot before creating workflows. Existing workflows retain the origin used at creation. `CALLPILOT_N8N_IMAGE` can pin an official image compatible with the local Docker engine.
 
 Keep all credentials, data, and workflow destinations local. The Compose configuration binds the editor to loopback and limits available nodes to the two required by the templates. See the [official n8n Docker setup](https://docs.n8n.io/hosting/installation/docker/) for supported Docker environments.
+
+The [interview demo launcher](../README.md#interview-demo-and-mock-telephony) starts a separate Node-based n8n instance with the demo's existing local workflows. It prints the editor URL after verifying readiness.
