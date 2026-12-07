@@ -1,0 +1,290 @@
+"use client";
+
+import Link from "next/link";
+import { useParams, usePathname } from "next/navigation";
+import { useState, type FormEvent, type ReactNode } from "react";
+import { API, api, duration, formatDate, label, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
+
+const links = [
+  ["/dashboard", "Overview"], ["/dashboard/calls", "Calls"],
+  ["/dashboard/analytics", "Analytics"], ["/dashboard/agents", "Agents"],
+  ["/dashboard/knowledge", "Knowledge"], ["/dashboard/leads", "Leads"], ["/dashboard/settings", "Settings"],
+];
+
+export function DashboardShell({ children }: { children: ReactNode }) {
+  const nav = usePathname();
+  const session = useResource<AppSettings>("/dashboard/settings");
+  const [key, setKey] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function login(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await api("/dashboard/login", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key }),
+      });
+      setKey("");
+      session.reload();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Sign-in failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function logout() {
+    setError("");
+    try {
+      await api("/dashboard/logout", { method: "POST" });
+      session.reload();
+    } catch {
+      setError("Could not sign out. Try again.");
+    }
+  }
+
+  return <div className="dash-shell">
+    <aside className="dash-sidebar">
+      <Link className="brand" href="/"><span className="mark" aria-hidden="true">◈</span> CallPilot <span>AI</span></Link>
+      <nav aria-label="Dashboard">
+        {links.map(([href, name]) => {
+          const current = href === "/dashboard" ? nav === href : nav.startsWith(href);
+          return <Link key={href} href={href} aria-current={current ? "page" : undefined}>{name}</Link>;
+        })}
+      </nav>
+      <Link className="secondary" href="/">Voice workspace</Link>
+      {session.data && <button className="secondary" onClick={logout}>Sign out</button>}
+    </aside>
+    <main className="dash-main">
+      {error && <p className="dash-error" role="alert">{error}</p>}
+      {session.data ? children : session.status === 401 ? <section className="dash-card login">
+        <h1>Sign in to CallPilot</h1>
+        <p>Enter the dashboard key configured on this computer to view call history and recordings.</p>
+        <form onSubmit={login}>
+          <label htmlFor="dashboard-key">Dashboard key</label>
+          <input id="dashboard-key" type="password" autoComplete="current-password" value={key} required onChange={e => setKey(e.target.value)} />
+          <button className="primary" disabled={busy} type="submit">{busy ? "Signing in…" : "Sign in"}</button>
+        </form>
+      </section> : <Notice error={session.error} retry={session.reload} />}
+    </main>
+  </div>;
+}
+
+export function Notice({ error, retry, children }: { error?: string; retry?: () => void; children?: ReactNode }) {
+  if (error) return <div className="dash-card dash-error" role="alert">
+    <p>{error}</p>{retry && <button className="secondary" onClick={retry}>Retry</button>}
+  </div>;
+  return <p className="dash-empty" role="status">{children ?? "Loading…"}</p>;
+}
+
+export function Heading({ title, description }: { title: string; description: string }) {
+  return <header className="dash-title"><h1>{title}</h1><p>{description}</p></header>;
+}
+
+export function CallTable({ calls }: { calls: Call[] }) {
+  if (!calls.length) return <Notice>No matching calls. Calls will appear here when a browser session is created.</Notice>;
+  return <div className="table-scroll"><table>
+    <thead><tr>{["Call ID", "Agent", "Start time", "Duration", "Status", "Recording", "Summary"].map(name => <th key={name} scope="col">{name}</th>)}</tr></thead>
+    <tbody>{calls.map(call => <tr key={call.id}>
+      <td><Link title={call.id} href={"/dashboard/calls/" + call.id}>{call.id.slice(0, 8)}</Link></td>
+      <td>{call.agent_name}</td>
+      <td>{call.started_at ? formatDate(call.started_at) : "—"}</td>
+      <td>{call.ended_at ? duration(call.duration_seconds) : "—"}</td>
+      <td><span className="dash-pill" data-status={call.status}>{label(call.status)}</span></td>
+      <td>{label(call.recording_status)}</td>
+      <td>{label(call.summary_status)}</td>
+    </tr>)}</tbody>
+  </table></div>;
+}
+
+function Chart({ data }: { data: Overview["daily"] }) {
+  if (!data.some(day => day.calls)) return <Notice>No calls in this period.</Notice>;
+  const max = Math.max(...data.map(day => day.calls));
+  return <div className="daily-chart" aria-label="Daily calls in UTC">
+    {data.map(day => <div className="chart-day" key={day.date} title={day.date + " · " + day.calls + " calls"}>
+      <span className="sr-only">{day.date}: {day.calls} calls</span>
+      <div className="chart-track" aria-hidden="true"><div style={{ height: (day.calls / max) * 100 + "%" }} /></div>
+      <small aria-hidden="true">{day.date.slice(5)}</small>
+    </div>)}
+  </div>;
+}
+
+export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
+  const [days, setDays] = useState(14);
+  const source = useResource<Overview>("/dashboard/overview?days=" + days, 10000);
+  const data = source.data;
+  return <>
+    <Heading title={analytics ? "Analytics" : "Overview"} description="Call activity and conversation duration across your workspace." />
+    {!data ? <Notice error={source.error} retry={source.reload} /> : <>
+      <div className="metric-grid">
+        {[
+          ["Total calls", data.total], ["Completed", data.completed], ["Failed or interrupted", data.unsuccessful],
+          ["Average duration", duration(data.average_duration_seconds)], ["Conversation minutes", (data.conversation_seconds / 60).toFixed(1)],
+          ["Calls today", data.today],
+        ].map(([title, value]) => <div className="dash-card metric" key={title}><p>{title}</p><strong>{value}</strong></div>)}
+      </div>
+      <section className="dash-card">
+        <div className="dashboard-heading"><h2>Daily call volume</h2><label>Period <select value={days} onChange={event => setDays(Number(event.target.value))}>
+          <option value={7}>Last 7 days</option><option value={14}>Last 14 days</option><option value={30}>Last 30 days</option>
+        </select></label></div>
+        <Chart data={data.daily} />
+      </section>
+      {!analytics && <section className="dash-card">
+        <div className="dashboard-heading"><h2>Recent calls</h2><Link href="/dashboard/calls">View call history</Link></div>
+        <CallTable calls={data.recent} />
+      </section>}
+    </>}
+  </>;
+}
+
+type CallPage = { items: Call[]; total: number; page: number; page_size: number };
+export function HistoryPage({ agentId }: { agentId?: string }) {
+  const [query, setQuery] = useState(new URLSearchParams());
+  const [page, setPage] = useState(1);
+  const source = useResource<CallPage>("/calls?" + new URLSearchParams({
+    ...Object.fromEntries(query), ...(agentId ? { agent_id: agentId } : {}), page: String(page),
+  }));
+  function filter(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const params = new URLSearchParams();
+    new FormData(event.currentTarget).forEach((value, name) => { if (value) params.set(name, String(value)); });
+    setPage(1);
+    setQuery(params);
+  }
+  const results = source.data;
+  return <>
+    <Heading title="Call history" description="Search by call ID or agent and open a conversation to see its details." />
+    {agentId && <p className="scope-note">Showing calls for the selected agent. <Link href="/dashboard/calls">View all calls</Link></p>}
+    <section className="dash-card">
+      <form className="call-filters" onSubmit={filter} onReset={() => { setPage(1); setQuery(new URLSearchParams()); }}>
+        <label>Search<input name="q" placeholder="Call ID or agent" /></label>
+        <label>Status<select name="status"><option value="">All statuses</option>
+          {["connecting", "active", "completed", "failed", "interrupted"].map(status => <option key={status} value={status}>{label(status)}</option>)}
+        </select></label>
+        <label>From date<input type="date" name="start" /></label><label>Through date<input type="date" name="end" /></label>
+        <label>Sort<select name="sort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="longest">Longest calls</option></select></label>
+        <button className="primary" type="submit">Apply filters</button><button className="secondary" type="reset">Reset</button>
+      </form>
+      {results ? <><CallTable calls={results.items} /><div className="pagination">
+        <p>{results.total} calls · Page {page}</p>
+        <button className="secondary" disabled={page === 1} onClick={() => setPage(page - 1)}>Previous</button>
+        <button className="secondary" disabled={page * results.page_size >= results.total} onClick={() => setPage(page + 1)}>Next</button>
+      </div></> : <Notice error={source.error} retry={source.reload} />}
+    </section>
+  </>;
+}
+
+type Message = { id: string; speaker: string; timestamp: string; content: string };
+type SummaryResponse = {
+  status: string; error?: string;
+  result?: { summary: string; outcome: string; customer_requirements: string[]; key_points: string[]; follow_up_required: boolean };
+};
+
+export function CallDetail() {
+  const { id } = useParams<{ id: string }>();
+  const path = "/calls/" + encodeURIComponent(id);
+  const call = useResource<Call>(path, 5000);
+  const transcript = useResource<Message[]>(path + "/transcript", 5000);
+  const summary = useResource<SummaryResponse>(path + "/summary", 5000);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  async function action(operation: "delete" | "retry") {
+    setBusy(true);
+    setError("");
+    try {
+      if (operation === "delete") {
+        await api(path + "/recording", { method: "DELETE" });
+        setConfirmDelete(false);
+        call.reload();
+      } else {
+        await api(path + "/summary/retry", { method: "POST" });
+        summary.reload();
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The action failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!call.data) return <Notice error={call.error} retry={call.reload} />;
+  const data = call.data;
+  const result = summary.data?.result;
+  const recording = API + "/api" + path + "/recording";
+  return <>
+    <Link href="/dashboard/calls">← Call history</Link>
+    <Heading title={"Call " + data.id.slice(0, 8)} description={data.agent_name + " · " + data.agent_description} />
+    {error && <p className="dash-error" role="alert">{error}</p>}
+    <section className="dash-card">
+      <dl className="detail-grid">
+        <div><dt>Started</dt><dd>{data.started_at ? formatDate(data.started_at) : "Never connected"}</dd></div>
+        <div><dt>Ended</dt><dd>{data.ended_at ? formatDate(data.ended_at) : "—"}</dd></div>
+        <div><dt>Duration</dt><dd>{data.ended_at ? duration(data.duration_seconds) : "—"}</dd></div>
+        <div><dt>Status</dt><dd className="dash-pill" data-status={data.status}>{label(data.status)}</dd></div>
+        {data.disconnect_reason && <div><dt>Disconnect reason</dt><dd>{label(data.disconnect_reason)}</dd></div>}
+      </dl>
+    </section>
+    <div className="detail-columns">
+      <section className="dash-card saved-transcript">
+        <h2>Transcript</h2>
+        {transcript.data?.length ? transcript.data.map(message => <article className="history-message" key={message.id}>
+          <div><strong>{message.speaker === "caller" ? "Caller" : data.agent_name}</strong><time>{formatDate(message.timestamp)}</time></div>
+          <p>{message.content}</p>
+        </article>) : <Notice error={transcript.error} retry={transcript.reload}>
+          {transcript.data ? "No finalized transcript messages for this call." : "Loading transcript…"}
+        </Notice>}
+      </section>
+      <div>
+        <section className="dash-card">
+          <div className="dashboard-heading"><h2>Recording</h2><span className="dash-pill">{label(data.recording_status)}</span></div>
+          <p>Consent {label(data.recording_consent)}{data.recording_stopped_at && " · Stopped " + formatDate(data.recording_stopped_at)}</p>
+          {data.recording_status === "ready" ? <>
+            <audio controls preload="metadata" src={recording} aria-label="Call recording" onError={() => setError("Recording playback is unavailable.")} />
+            <div className="record-actions">
+              <a className="secondary" href={recording + "/download"}>Download</a>
+              <button className="danger" onClick={() => setConfirmDelete(!confirmDelete)} disabled={busy}>Delete recording</button>
+            </div>
+            {confirmDelete && <p>Delete this recording permanently? <button className="danger" disabled={busy} onClick={() => void action("delete")}>Confirm deletion</button></p>}
+          </> : <Notice>{data.recording_status === "disabled" ? data.recording_consent === "declined" ? "The caller declined recording." : "No affirmative recording decision was saved." : "No audio is available for playback."}</Notice>}
+        </section>
+        <section className="dash-card summary">
+          <div className="dashboard-heading"><h2>AI summary</h2><span className="dash-pill">{label(summary.data?.status ?? null)}</span></div>
+          {result ? <>
+            <p>{result.summary}</p>
+            <dl className="detail-grid"><div><dt>Outcome</dt><dd>{label(result.outcome)}</dd></div>
+              <div><dt>Follow-up</dt><dd>{result.follow_up_required ? "Recommended" : "No follow-up indicated"}</dd></div></dl>
+            <SummaryList title="Customer requirements" items={result.customer_requirements} />
+            <SummaryList title="Key points and action items" items={result.key_points} />
+          </> : <Notice error={summary.error} retry={summary.reload}>
+            {summary.data?.error || (summary.data ? "The summary will appear after the call is processed." : "Loading summary…")}
+          </Notice>}
+          {summary.data?.status === "failed" && <button className="secondary" disabled={busy} onClick={() => void action("retry")}>Retry summary</button>}
+        </section>
+      </div>
+    </div>
+  </>;
+}
+
+function SummaryList({ title, items }: { title: string; items: string[] }) {
+  return <div><h3>{title}</h3>{items.length ? <ul>{items.map((item, i) => <li key={i}>{item}</li>)}</ul> : <p>No items recorded.</p>}</div>;
+}
+
+export function SettingsPage() {
+  const source = useResource<AppSettings>("/dashboard/settings");
+  return <>
+    <Heading title="Settings" description="Local workspace settings are managed through the backend environment file." />
+    {source.data ? <section className="dash-card">
+      <dl className="detail-grid">
+        <div><dt>Recording</dt><dd>Off by default, with consent per call</dd></div>
+        <div><dt>Recording retention</dt><dd>{source.data.recording_retention_days} days</dd></div>
+        <div><dt>Maximum recording size</dt><dd>{source.data.maximum_recording_mib} MiB</dd></div>
+        <div><dt>Summary model</dt><dd>{source.data.summary_model}</dd></div>
+        <div><dt>Reporting timezone</dt><dd>{source.data.reporting_timezone}</dd></div>
+      </dl>
+    </section> : <Notice error={source.error} retry={source.reload} />}
+  </>;
+}

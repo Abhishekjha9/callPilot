@@ -1,0 +1,119 @@
+import asyncio
+import logging
+
+from livekit import api
+from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, SessionConnectOptions, cli, room_io
+from livekit.plugins import silero
+
+from config import PIPER_MODEL, validate_livekit
+from history import CallHistory
+from studio import Studio, StudioAgent, voice_path
+from providers.ollama import LLM_CONNECT_OPTIONS, create_llm, verify_ollama
+from providers.piper import PiperTTS
+from providers.whisper import WhisperSTT
+
+server = AgentServer(num_idle_processes=1, initialize_process_timeout=25, host="127.0.0.1", port=0)
+logger = logging.getLogger("callpilot")
+
+
+def prewarm(process: JobProcess):
+    process.userdata["vad"] = silero.VAD.load(min_silence_duration=0.55)
+    process.userdata["stt"] = WhisperSTT()
+    process.userdata["tts"] = PiperTTS()
+
+
+server.setup_fnc = prewarm
+
+
+@server.rtc_session(agent_name="callpilot-alex")
+async def entrypoint(ctx: JobContext):
+    await ctx.connect()
+    history = CallHistory(ctx)
+    if history.task and any(p.identity.startswith("caller-") for p in ctx.room.remote_participants.values()):
+        history.send("started")
+    try:
+        await asyncio.to_thread(verify_ollama)
+    except RuntimeError:
+        history.send("ended", status="failed", reason="local_model_unavailable")
+        logger.error("Ollama is unavailable for the requested call.")
+        await ctx.room.local_participant.set_attributes({"callpilot.error": "local-model"})
+        return
+
+    studio = Studio(ctx.room.name)
+    try:
+        config = await studio.configure()
+        model_path = voice_path(config["voice"])
+        speech = ctx.proc.userdata["tts"] if model_path == PIPER_MODEL else await asyncio.to_thread(PiperTTS, model_path)
+    except Exception:
+        history.send("ended", status="failed", reason="agent_configuration_unavailable")
+        logger.warning("Agent configuration or voice could not be loaded.")
+        await ctx.room.local_participant.set_attributes({"callpilot.error": "agent-config"})
+        return
+
+    session = AgentSession(
+        vad=ctx.proc.userdata["vad"],
+        stt=ctx.proc.userdata["stt"],
+        llm=create_llm(),
+        conn_options=SessionConnectOptions(llm_conn_options=LLM_CONNECT_OPTIONS),
+        tts=speech,
+        turn_handling={
+            "turn_detection": "vad",
+            "interruption": {"mode": "vad"},
+            "preemptive_generation": {"enabled": not bool(config["knowledge"])},
+        },
+    )
+    history.bind(session)
+    provider_failed = asyncio.Event()
+
+    @session.on("error")
+    def on_error(event):
+        if not getattr(event.error, "recoverable", False):
+            logger.error("Voice pipeline error in %s", type(event.error).__name__)
+            history.send("ended", status="failed", reason="voice_pipeline_error")
+            provider_failed.set()
+
+    async def report_failure():
+        await provider_failed.wait()
+        await ctx.room.local_participant.set_attributes({"callpilot.error": "local-model"})
+
+    async def enforce_limit():
+        await asyncio.sleep(config["max_duration_seconds"])
+        history.send("ended", status="completed", reason="max_duration")
+        try:
+            await ctx.api.room.delete_room(api.DeleteRoomRequest(room=ctx.room.name))
+        except Exception:
+            logger.warning("Could not close the room at the conversation limit.")
+            await session.aclose()
+            ctx.shutdown(reason="max_duration")
+
+    reporter = asyncio.create_task(report_failure())
+    limiter = asyncio.create_task(enforce_limit())
+
+    async def cleanup():
+        reporter.cancel()
+        limiter.cancel()
+        await asyncio.gather(reporter, limiter, return_exceptions=True)
+
+    ctx.add_shutdown_callback(cleanup)
+    await session.start(
+        room=ctx.room,
+        agent=StudioAgent(studio, config),
+        room_options=room_io.RoomOptions(text_input=False, close_on_disconnect=True),
+    )
+    history.ready = True
+    history.send("agent_ready")
+    session.say(config["greeting"], allow_interruptions=True)
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] in {"start", "dev"}:
+        validate_livekit()
+        try:
+            verify_ollama()
+            PiperTTS()
+            WhisperSTT()
+        except Exception as exc:
+            raise SystemExit(f"Local model startup check failed: {exc}") from exc
+    cli.run_app(server)

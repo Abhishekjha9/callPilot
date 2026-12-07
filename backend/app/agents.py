@@ -1,0 +1,172 @@
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from sqlalchemy import delete, select
+from typing import Annotated, Literal
+
+from .config import ROOT
+from .database import now
+from .lifecycle import sessions
+from .models import ALEX_ID, Agent, AgentKnowledge, Call, KnowledgeSource
+from .security import check_origin, dashboard_required, service_required
+
+router = APIRouter(prefix="/api/agents", dependencies=[Depends(dashboard_required)])
+internal = APIRouter(prefix="/api/internal/calls", dependencies=[Depends(service_required)])
+VOICE_ROOT = ROOT.parent / "voice-agent" / "models"
+ShortName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+
+
+class AgentInput(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    name: ShortName
+    description: str = Field(default="", max_length=2000)
+    organization: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    system_prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)]
+    greeting: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    language: Literal["en"] = "en"
+    voice: str = Field(pattern=r"^en[_-][A-Za-z0-9_-]{1,94}$")
+    objectives: str = Field(default="", max_length=3000)
+    tone: str = Field(default="", max_length=120)
+    max_duration_seconds: int = Field(default=900, ge=30, le=7200)
+    active: bool = True
+    knowledge_ids: list[UUID] = Field(default_factory=list, max_length=50)
+
+
+class AgentResult(AgentInput):
+    id: UUID
+    created_at: datetime
+    updated_at: datetime
+    archived_at: datetime | None
+    is_default: bool
+
+
+def voices():
+    return sorted(path.stem for path in VOICE_ROOT.glob("en*.onnx")
+                  if path.is_file() and path.with_suffix(".onnx.json").is_file())
+
+
+async def associations(db, agent_id):
+    return list(await db.scalars(select(AgentKnowledge.source_id).where(AgentKnowledge.agent_id == agent_id)))
+
+
+def serialize_agent(agent, ids):
+    values = AgentInput.model_validate(agent).model_dump()
+    values["knowledge_ids"] = ids
+    return AgentResult(**values, id=agent.id, created_at=agent.created_at, updated_at=agent.updated_at,
+                       archived_at=agent.archived_at, is_default=agent.id == ALEX_ID)
+
+
+async def get_agent(db, agent_id, lock=False):
+    agent = await db.get(Agent, agent_id, with_for_update=lock)
+    if not agent:
+        raise HTTPException(404, "Agent not found.")
+    return agent
+
+
+async def save(db, agent, payload):
+    if payload.voice not in voices():
+        raise HTTPException(422, "Select an installed English Piper voice.")
+    ids = set(payload.knowledge_ids)
+    installed = set(await db.scalars(select(KnowledgeSource.id).where(KnowledgeSource.id.in_(ids))))
+    if ids != installed:
+        raise HTTPException(422, "One or more knowledge sources are unavailable.")
+    if agent.id == ALEX_ID and not payload.active:
+        raise HTTPException(409, "The default agent must stay active.")
+    for key, value in payload.model_dump(exclude={"knowledge_ids"}).items():
+        setattr(agent, key, value)
+    agent.updated_at = now()
+    await db.flush()
+    await db.execute(delete(AgentKnowledge).where(AgentKnowledge.agent_id == agent.id))
+    db.add_all([AgentKnowledge(agent_id=agent.id, source_id=source_id) for source_id in ids])
+    return serialize_agent(agent, sorted(ids))
+
+
+@router.get("/voices")
+def voice_options() -> list[str]:
+    return voices()
+
+
+@router.get("")
+async def list_agents(request: Request) -> list[AgentResult]:
+    async with sessions(request)() as db:
+        agents = (await db.scalars(select(Agent).order_by(Agent.archived_at.is_not(None), Agent.name, Agent.id))).all()
+        links = {}
+        for item in await db.scalars(select(AgentKnowledge)):
+            links.setdefault(item.agent_id, []).append(item.source_id)
+        return [serialize_agent(agent, links.get(agent.id, [])) for agent in agents]
+
+
+@router.post("", status_code=201)
+async def create(request: Request, payload: AgentInput) -> AgentResult:
+    check_origin(request)
+    async with sessions(request).begin() as db:
+        agent = Agent(id=uuid4())
+        db.add(agent)
+        with db.no_autoflush:
+            return await save(db, agent, payload)
+
+
+@router.get("/{agent_id}")
+async def detail(request: Request, agent_id: UUID) -> AgentResult:
+    async with sessions(request)() as db:
+        return serialize_agent(await get_agent(db, agent_id), await associations(db, agent_id))
+
+
+@router.put("/{agent_id}")
+async def update(request: Request, agent_id: UUID, payload: AgentInput) -> AgentResult:
+    check_origin(request)
+    async with sessions(request).begin() as db:
+        agent = await get_agent(db, agent_id, lock=True)
+        if agent.archived_at:
+            raise HTTPException(409, "Archived agents are read-only. Duplicate this agent to edit it.")
+        return await save(db, agent, payload)
+
+
+@router.post("/{agent_id}/duplicate", status_code=201)
+async def duplicate(request: Request, agent_id: UUID) -> AgentResult:
+    check_origin(request)
+    async with sessions(request).begin() as db:
+        agent = await get_agent(db, agent_id, lock=True)
+        values = serialize_agent(agent, await associations(db, agent_id)).model_dump(include=set(AgentInput.model_fields))
+        payload = AgentInput(**(values | {"name": agent.name[:73] + " (copy)", "active": False}))
+        clone = Agent(id=uuid4())
+        db.add(clone)
+        with db.no_autoflush:
+            return await save(db, clone, payload)
+
+
+@router.post("/{agent_id}/archive")
+async def archive(request: Request, agent_id: UUID) -> AgentResult:
+    check_origin(request)
+    if agent_id == ALEX_ID:
+        raise HTTPException(409, "The default agent cannot be archived.")
+    async with sessions(request).begin() as db:
+        agent = await get_agent(db, agent_id, lock=True)
+        agent.archived_at = agent.archived_at or now()
+        agent.active = False
+        agent.updated_at = now()
+        return serialize_agent(agent, await associations(db, agent_id))
+
+
+async def snapshot(db, agent_id, *, testing=False):
+    agent = await db.get(Agent, agent_id, with_for_update={"read": True})
+    if not agent or agent.archived_at or (not agent.active and not testing):
+        raise HTTPException(404, "This agent is unavailable.")
+    config = AgentInput.model_validate(agent).model_dump(exclude={"knowledge_ids", "active"})
+    sources = await db.execute(select(KnowledgeSource.id, KnowledgeSource.revision).join(
+        AgentKnowledge, AgentKnowledge.source_id == KnowledgeSource.id
+    ).where(AgentKnowledge.agent_id == agent.id))
+    config["knowledge"] = {str(source_id): revision for source_id, revision in sources}
+    config["agent_id"] = str(agent.id)
+    return config
+
+
+@internal.get("/{room}/configuration")
+async def configuration(request: Request, room: str):
+    async with sessions(request)() as db:
+        call = await db.scalar(select(Call).where(Call.livekit_room_name == room))
+        if not call:
+            raise HTTPException(404, "Unknown call.")
+        return call.agent_snapshot or await snapshot(db, call.agent_id, testing=True)

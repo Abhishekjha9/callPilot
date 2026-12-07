@@ -1,0 +1,239 @@
+import os
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import Date, cast, func, or_, select
+
+from .database import now
+from .lifecycle import sessions
+from .models import Agent, Call, Summary, SummaryJob, Transcript
+from .recordings import retention_days
+from .security import COOKIE, check_origin, dashboard_cookie, dashboard_required, matches
+
+router = APIRouter(prefix="/api")
+ADMIN = [Depends(dashboard_required)]
+Status = Literal["connecting", "active", "completed", "failed", "interrupted"]
+
+
+class Login(BaseModel):
+    key: str = Field(max_length=256)
+
+
+@router.post("/dashboard/login")
+def login(request: Request, response: Response, payload: Login):
+    check_origin(request)
+    if not matches(payload.key, os.getenv("DASHBOARD_KEY", "")):
+        raise HTTPException(401, "Invalid dashboard key.")
+    response.set_cookie(COOKIE, dashboard_cookie(), max_age=28800, httponly=True, samesite="strict", path="/api")
+    return {"signedIn": True}
+
+
+@router.post("/dashboard/logout")
+def logout(request: Request, response: Response):
+    check_origin(request)
+    response.delete_cookie(COOKIE, path="/api")
+    return {"signedIn": False}
+
+
+@router.get("/dashboard/settings", dependencies=ADMIN)
+def settings():
+    return {"recording_retention_days": retention_days(), "reporting_timezone": "UTC",
+            "summary_model": os.getenv("OLLAMA_MODEL", "llama3.2:3b"), "maximum_recording_mib": 32}
+
+
+class CallRow(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    agent_id: UUID
+    agent_name: str
+    agent_description: str
+    started_at: datetime | None
+    ended_at: datetime | None
+    created_at: datetime
+    duration_seconds: int
+    status: Status
+    disconnect_reason: str | None
+    recording_status: str
+    recording_consent: str
+    recording_stopped_at: datetime | None
+    summary_status: str | None
+
+
+class CallPage(BaseModel):
+    items: list[CallRow]
+    total: int
+    page: int
+    page_size: int
+
+
+class TranscriptRow(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    speaker: Literal["caller", "agent"]
+    content: str
+    timestamp: datetime
+    sequence_number: int
+    is_final: bool
+
+
+class SummaryRow(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    summary: str
+    outcome: str
+    customer_requirements: list[str]
+    key_points: list[str]
+    follow_up_required: bool
+    generated_at: datetime
+
+
+class SummaryResult(BaseModel):
+    status: str
+    error: str | None = None
+    result: SummaryRow | None = None
+
+
+class DayCount(BaseModel):
+    date: date
+    calls: int
+
+
+class Overview(BaseModel):
+    total: int
+    completed: int
+    unsuccessful: int
+    average_duration_seconds: float
+    conversation_seconds: int
+    today: int
+    daily: list[DayCount]
+    recent: list[CallRow]
+
+
+def rows():
+    return select(Call, Agent, SummaryJob.status).join(Agent, Agent.id == Call.agent_id).outerjoin(
+        SummaryJob, SummaryJob.call_id == Call.id
+    )
+
+
+def serialize(row):
+    call, agent, summary_status = row
+    return CallRow(
+        id=call.id, agent_id=agent.id, agent_name=(call.agent_snapshot or {}).get("name", agent.name),
+        agent_description=(call.agent_snapshot or {}).get("description", agent.description),
+        started_at=call.started_at, ended_at=call.ended_at, created_at=call.created_at,
+        duration_seconds=call.duration_seconds, status=call.status,
+        disconnect_reason=call.disconnect_reason, recording_status=call.recording_status, recording_consent=call.recording_consent,
+        recording_stopped_at=call.recording_stopped_at, summary_status=summary_status,
+    )
+
+
+def midnight(day):
+    return datetime.combine(day, time.min, timezone.utc)
+
+
+@router.get("/calls", dependencies=ADMIN)
+async def calls(request: Request, q: str = Query("", max_length=120), status: Status | None = None,
+                start: date | None = None, end: date | None = None, agent_id: UUID | None = None,
+                sort: Literal["newest", "oldest", "longest"] = "newest",
+                page: int = Query(1, ge=1, le=100000), page_size: int = Query(20, ge=1, le=100)):
+    if start and end and start > end:
+        raise HTTPException(422, "Start date must be on or before end date.")
+    clauses = [Call.agent_id == agent_id] if agent_id else []
+    if q := q.strip():
+        clauses.append(or_(cast(Call.id, Agent.name.type).icontains(q, autoescape=True),
+                           Agent.name.icontains(q, autoescape=True)))
+    if status:
+        clauses.append(Call.status == status)
+    if start:
+        clauses.append(Call.created_at >= midnight(start))
+    if end:
+        if end == date.max:
+            raise HTTPException(422, "End date is outside the supported range.")
+        clauses.append(Call.created_at < midnight(end + timedelta(days=1)))
+    order = {"newest": [Call.created_at.desc()], "oldest": [Call.created_at],
+             "longest": [Call.duration_seconds.desc(), Call.created_at.desc()]}[sort]
+    async with sessions(request)() as db:
+        total = await db.scalar(select(func.count()).select_from(Call).join(Agent).where(*clauses))
+        result = await db.execute(rows().where(*clauses).order_by(*order, Call.id)
+                                  .offset((page - 1) * page_size).limit(page_size))
+        return CallPage(items=[serialize(row) for row in result], total=total, page=page, page_size=page_size)
+
+
+@router.get("/calls/{call_id}", dependencies=ADMIN)
+async def detail(request: Request, call_id: UUID) -> CallRow:
+    async with sessions(request)() as db:
+        row = (await db.execute(rows().where(Call.id == call_id))).one_or_none()
+        if row is None:
+            raise HTTPException(404, "Call not found.")
+        return serialize(row)
+
+
+async def require_call(db, call_id):
+    if not await db.get(Call, call_id):
+        raise HTTPException(404, "Call not found.")
+
+
+@router.get("/calls/{call_id}/transcript", dependencies=ADMIN)
+async def transcript(request: Request, call_id: UUID) -> list[TranscriptRow]:
+    async with sessions(request)() as db:
+        await require_call(db, call_id)
+        return [TranscriptRow.model_validate(row) for row in await db.scalars(
+            select(Transcript).where(Transcript.call_id == call_id, Transcript.is_final.is_(True))
+            .order_by(Transcript.timestamp, Transcript.sequence_number)
+        )]
+
+
+@router.get("/calls/{call_id}/summary", dependencies=ADMIN)
+async def summary(request: Request, call_id: UUID) -> SummaryResult:
+    async with sessions(request)() as db:
+        await require_call(db, call_id)
+        job = await db.get(SummaryJob, call_id)
+        if not job:
+            return SummaryResult(status="waiting")
+        result = await db.scalar(select(Summary).where(Summary.call_id == call_id))
+        return SummaryResult(status=job.status, error=job.error, result=SummaryRow.model_validate(result) if result else None)
+
+
+@router.post("/calls/{call_id}/summary/retry", dependencies=ADMIN)
+async def retry_summary(request: Request, call_id: UUID):
+    check_origin(request)
+    async with sessions(request).begin() as db:
+        job = await db.get(SummaryJob, call_id, with_for_update=True)
+        if not job or job.status != "failed":
+            raise HTTPException(409, "Only failed summaries can be retried.")
+        job.status, job.error, job.attempts, job.available_at = "queued", None, 0, now()
+    return {"status": "queued"}
+
+
+async def recent(db):
+    return [serialize(row) for row in await db.execute(rows().order_by(Call.created_at.desc(), Call.id).limit(8))]
+
+
+@router.get("/dashboard/activity", dependencies=ADMIN)
+async def activity(request: Request) -> list[CallRow]:
+    async with sessions(request)() as db:
+        return await recent(db)
+
+
+@router.get("/dashboard/overview", dependencies=ADMIN)
+async def overview(request: Request, days: int = Query(14, ge=1, le=90)) -> Overview:
+    today = now().date()
+    first = today - timedelta(days=days - 1)
+    terminal = Call.ended_at.is_not(None) & Call.started_at.is_not(None)
+    async with sessions(request)() as db:
+        total, completed, bad, avg, seconds, today_count = (await db.execute(select(
+            func.count(), func.count().filter(Call.status == "completed"),
+            func.count().filter(Call.status.in_(("failed", "interrupted"))),
+            func.avg(Call.duration_seconds).filter(terminal), func.sum(Call.duration_seconds).filter(terminal),
+            func.count().filter(Call.created_at >= midnight(today)),
+        ).select_from(Call))).one()
+        day = cast(func.timezone("UTC", Call.created_at), Date)
+        volume = dict((await db.execute(select(day, func.count()).where(
+            Call.created_at >= midnight(first)
+        ).group_by(day))).all())
+        daily = [DayCount(date=d, calls=volume.get(d, 0)) for d in
+                 (first + timedelta(days=i) for i in range(days))]
+        return Overview(total=total, completed=completed, unsuccessful=bad, average_duration_seconds=float(avg or 0),
+                        conversation_seconds=seconds or 0, today=today_count, daily=daily, recent=await recent(db))

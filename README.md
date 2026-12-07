@@ -1,0 +1,130 @@
+# CallPilot AI
+
+CallPilot AI connects a browser microphone to Alex, the English-speaking AI assistant for Vertexx Studio. CallPilot includes persistent history, analytics, opt-in local recording, configurable agents, scoped knowledge, and post-call lead extraction.
+
+## Install on Apple Silicon
+
+Use Python 3.12, Node.js 24 LTS, pnpm 9, PostgreSQL 15 or newer, Ollama, and a local LiveKit server.
+
+```bash
+brew install python@3.12 node@24 postgresql@15 ollama livekit
+export PATH="$(brew --prefix node@24)/bin:$PATH"
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r backend/requirements.txt -r voice-agent/requirements.txt
+pnpm --dir frontend install --frozen-lockfile
+cp frontend/.env.example frontend/.env.local
+cp .env.example .env
+chmod 600 .env
+```
+
+Use an existing PostgreSQL instance or create a dedicated loopback development cluster. Run initialization and database creation once. On subsequent runs, use the `pg_ctl ... start` command only.
+
+```bash
+pgbin="$(brew --prefix postgresql@15)/bin"
+mkdir -p .callpilot
+"$pgbin/initdb" -D .callpilot/pg -A trust --no-locale -E UTF8
+"$pgbin/pg_ctl" -D .callpilot/pg -l .callpilot/postgres.log \
+  -o "-h 127.0.0.1 -p 55432 -k $PWD/.callpilot" -w start
+"$pgbin/createdb" -h 127.0.0.1 -p 55432 callpilot
+```
+
+The example uses PostgreSQL trust authentication for a single-user, loopback-only workstation. Use password authentication and a restricted database role on shared machines. Set `DATABASE_URL=postgresql+asyncpg://YOUR_MAC_USERNAME@127.0.0.1:55432/callpilot` in `.env`, using the macOS username shown by `id -un`, or use your own PostgreSQL DSN.
+
+Run `openssl rand -hex 32` twice and set distinct values for `DASHBOARD_KEY` and `CALLPILOT_SERVICE_KEY`. The first signs in to the dashboard. The second authenticates the agent to the backend and belongs in server environment files only. The backend and agent load this root file. Process environment values take precedence, followed by any service-specific `.env`.
+
+For local LiveKit, set these [documented development settings](https://docs.livekit.io/transport/self-hosting/local/) in `.env`.
+
+```env
+LIVEKIT_URL=ws://127.0.0.1:7880
+LIVEKIT_API_KEY=devkey
+LIVEKIT_API_SECRET=secret
+FRONTEND_ORIGIN=http://localhost:3000
+RECORDING_RETENTION_DAYS=30
+```
+
+Apply the schema and seed Alex. For an existing Phase 2 checkout, leave PostgreSQL and its data directory in place. Update the Python dependencies, apply the two additive Phase 3 migrations, then restart the backend, voice agent, and post-call worker.
+
+```bash
+.venv/bin/python -m pip install -r backend/requirements.txt -r voice-agent/requirements.txt
+.venv/bin/alembic -c backend/alembic.ini upgrade head
+```
+
+The migration backfills granted consent where a recording row exists. Older disabled calls retain an undecided value because the earlier UI did not persist whether the caller declined. Existing recordings remain in place.
+
+On a new database, the same migration command initializes all tables.
+
+## Start the services
+
+Run these in separate terminals from the project root.
+
+```bash
+livekit-server --dev
+bash scripts/run.sh ollama
+bash scripts/run.sh backend
+bash scripts/run.sh worker
+bash scripts/run.sh agent
+bash scripts/run.sh frontend
+```
+
+On first setup, run `bash scripts/models.sh` after Ollama starts and before starting the agent. Allow around 2.3 GB for local models. Pass `OLLAMA_MODEL`, `WHISPER_MODEL`, or `PIPER_VOICE` to the model download script if you change them. The Ollama launcher binds to loopback and disables cloud inference.
+
+Open [Voice workspace](http://localhost:3000) to make a call. Choose **Start call**, then select **Allow recording** or **Continue without recording**. The choice is saved with the call. **Stop recording** ends capture immediately and starts saving the captured portion while the conversation continues. **End call** saves any recording still in progress. If a finalized upload fails, **Retry pending recording upload** can recover the private copy from the same browser profile. Open [Dashboard](http://localhost:3000/dashboard) and sign in with the value of `DASHBOARD_KEY`. For Cloud use, a LiveKit project URL and credentials can replace the local development values. Cloud verification is separate.
+
+## Phase 3 workspace
+
+- [Agent Studio](http://localhost:3000/dashboard/agents) lets you create, edit, duplicate, archive, and test agents or open their call history. Alex remains the public default. Sign in to select other active agents in the voice workspace. The Agent Studio test route can also call inactive drafts.
+- [Knowledge base](http://localhost:3000/dashboard/knowledge) accepts UTF-8 TXT, Markdown, PDFs with selectable text, and manually entered FAQs. Uploads are limited to 8 MiB, with additional page and extracted-text limits. Preview, replace, delete, and associate sources with agents from their detail page. An agent editor can also set its sources.
+- [Leads](http://localhost:3000/dashboard/leads) lists extracted leads with search, filters, sorting, and pagination. Open a lead to edit fields, set its status, add follow-up notes, and access associated calls and transcripts.
+
+The voice menu lists installed English Piper model and configuration pairs. To install another voice from the project root, use:
+
+```bash
+.venv/bin/python -m piper_tts.download_voices --download-dir voice-agent/models en_US-amy-low
+```
+
+## Architecture
+
+- **Database.** SQLAlchemy async models and Alembic manage agent configuration, calls, finalized transcripts, recording consent, audio metadata, summaries, durable jobs, source revisions and chunks, agent-source associations, leads, and lead-call links. Calls and records use UUID identifiers. Foreign keys and unique room, transcript event, and per-call recording and summary constraints protect integrity.
+- **Lifecycle.** Token issuance creates a call in PostgreSQL. Alex sends authenticated, ordered lifecycle and transcript events. The maintenance worker also checks LiveKit room membership and resolves stale or interrupted calls even if the browser or agent stops reporting. Duplicate transcript events are ignored. Late finalized events requeue the summary. Transcript timestamps reflect when the agent received or committed each message.
+- **Agent dispatch and retrieval.** The backend stores a configuration snapshot per call. The voice worker reads it through a service-authenticated endpoint, so prompts, greetings, voices, duration limits, and source revisions stay stable across edits. PostgreSQL 15 full-text search uses a GIN index to retrieve up to three passages scoped to those revisions. Uploaded fact text is supplied as untrusted, turn-local context. Deleting a source revokes its passages, including prior revisions. [PostgreSQL full-text indexes](https://www.postgresql.org/docs/15/textsearch-indexes.html) · [LiveKit turn-scoped retrieval](https://docs.livekit.io/agents/logic/external-data/)
+- **Recording.** The browser mixes the published microphone and subscribed agent audio using a single Web Audio clock and records that stream with MediaRecorder. Local self-hosted [Egress requires a separate service and Redis](https://docs.livekit.io/transport/self-hosting/egress/). The browser approach keeps the local deployment small. The backend stores audio in a replaceable local storage adapter under `.callpilot/recordings/` by default. PostgreSQL stores only metadata. Playback and downloads require a dashboard session, and deletion removes the private file. The worker enforces `RECORDING_RETENTION_DAYS`. Set `RECORDING_DIR` to override the storage directory.
+- **Summaries.** One separate worker leases jobs from PostgreSQL, asks Ollama for schema-constrained JSON, validates the result and persists it. Interrupted jobs become eligible again after lease expiry. The worker defers analysis during live calls, automatically retries transient failures, and exposes manual retry for failed summaries. Lead extraction uses the same durable job, requires caller evidence, and preserves manually edited records. Reprocessing can update an unedited lead for the same call. Leads from separate calls remain separate.
+- **Dashboard.** Overview, call history, call details, analytics, and settings share a responsive sidebar. Metrics and date filters use UTC. History search, sorting, and pagination execute in PostgreSQL.
+
+## API routes
+
+- `GET /health`, `GET /api/config`, `POST /api/livekit/token`
+- `POST /api/dashboard/login`, `POST /api/dashboard/logout`, `GET /api/dashboard/settings`
+- `GET /api/dashboard/overview`, `GET /api/dashboard/activity`, `GET /api/calls`
+- `GET /api/calls/{id}`, `GET /api/calls/{id}/transcript`, `GET /api/calls/{id}/summary`, `POST /api/calls/{id}/summary/retry`
+- `GET /api/calls/{id}/recording`, `GET /api/calls/{id}/recording/download`, `DELETE /api/calls/{id}/recording`
+- `PUT /api/calls/{id}/recording`, `POST /api/calls/{id}/recording/stopped`, and `POST /api/calls/{id}/recording/failed` use the per-call recording key.
+- `GET /api/agents`, `POST /api/agents`, `GET /api/agents/voices`, `GET /api/agents/{id}`, `PUT /api/agents/{id}`, `POST /api/agents/{id}/duplicate`, and `POST /api/agents/{id}/archive`.
+- `GET /api/knowledge`, `POST /api/knowledge`, `GET /api/knowledge/{id}`, `PUT /api/knowledge/{id}`, `PUT /api/knowledge/{id}/agents`, and `DELETE /api/knowledge/{id}`.
+- `GET /api/leads`, `GET /api/leads/{id}`, `PUT /api/leads/{id}`, and `GET /api/leads/{id}/calls`.
+- `POST /api/internal/calls/{room}/events`, `GET /api/internal/calls/{room}/configuration`, and `POST /api/internal/calls/{room}/knowledge` require the service key. The dashboard session protects management endpoints and browser calls to non-default agents.
+
+## Verify
+
+```bash
+"$pgbin/createdb" -h 127.0.0.1 -p 55432 callpilot_test
+CALLPILOT_TEST_DATABASE_URL="postgresql+asyncpg://$(id -un)@127.0.0.1:55432/callpilot_test" \
+  .venv/bin/python -m unittest discover -s backend/tests -v
+.venv/bin/pip check
+pnpm --dir frontend lint
+pnpm --dir frontend build
+pnpm --dir frontend typecheck
+HF_HOME="$PWD/voice-agent/models/huggingface" .venv/bin/python voice-agent/verify_models.py
+```
+
+Use only a dedicated database for integration tests. For a browser regression, make one call with consent and one without. After ending, verify the history row, transcript, duration, summary, dashboard totals, and recording availability. Play back and download the consented recording, and verify an unauthenticated request cannot access it.
+
+## Local development limits
+
+- Closing or refreshing the tab before capture finalizes can lose the recording. The worker marks abandoned uploads incomplete. Finalized audio is staged in IndexedDB where available and can be retried within the 24-hour upload window from the same browser profile. Private browsing, quota restrictions, or clearing site data can prevent recovery. Recordings are buffered in the tab, capped at 32 MiB, and may begin with an initial gap as tracks subscribe. Transcript timestamps are server event times, so the UI does not use them as recording seek offsets.
+- If LiveKit reconciliation closes a call after an agent crash, the recorded end time is an estimate based on the last observed membership. Final transcript events still queued inside a crashed process can be lost.
+- Scanned PDFs require OCR before upload. Lexical retrieval depends on matching terms, and a local model can still misinterpret retrieved passages. The app exposes only installed English voices. Configuration changes apply to new calls.
+- Whisper is English-only and produces text at utterance boundaries. Local cold starts can add latency. Summary input is bounded for long calls, and output quality depends on the local model.
+- The loopback development boundary uses a shared dashboard key, cookie sessions, and origin checks. Public deployment requires user authentication, per-user authorization, TLS, rate limiting, and reviewed retention and privacy controls for recordings and transcripts.
+
+Phase 1 voice implementation references include the [LiveKit Ollama integration](https://docs.livekit.io/agents/models/llm/ollama/), [dispatch](https://docs.livekit.io/agents/server/agent-dispatch/), [text streams](https://docs.livekit.io/agents/multimodality/text/), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), and [Piper](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/API_PYTHON.md).

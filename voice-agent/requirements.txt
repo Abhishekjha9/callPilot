@@ -1,0 +1,7 @@
+livekit-agents[openai,silero]==1.8.13
+faster-whisper==1.2.1
+piper-tts==1.9.0
+python-dotenv==1.2.4
+httpx2==2.18.0
+livekit==1.2.1
+numpy==2.5.5
