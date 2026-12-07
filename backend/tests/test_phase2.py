@@ -19,7 +19,7 @@ from backend.app.database import now, open_database
 from backend.app.main import ORIGIN, app
 from backend.app.models import Call, Recording, SummaryJob
 from backend.app.worker import Analysis, maintain_recordings, process_job, reconcile, summarize
-from backend.tests.support import reset_test_database
+from backend.tests.support import TEST_PASSWORD, create_user, reset_test_database, sign_in
 
 
 class SummaryTests(unittest.IsolatedAsyncioTestCase):
@@ -53,8 +53,10 @@ class PostgresTests(unittest.TestCase):
             service = {"Authorization": "Bearer integration-worker-key"}
             with TestClient(app) as browser:
                 self.assertEqual(browser.get("/api/calls").status_code, 401)
-                self.assertEqual(browser.post("/api/dashboard/login", json={"key": "bad"}).status_code, 401)
-                self.assertEqual(browser.post("/api/dashboard/login", json={"key": "integration-dashboard-key"},
+                create_user("owner@example.test")
+                self.assertEqual(browser.post("/api/auth/login", json={
+                    "email": "owner@example.test", "password": "wrong-password-123"}).status_code, 401)
+                self.assertEqual(browser.post("/api/auth/login", json={"email": "owner@example.test", "password": TEST_PASSWORD},
                                               headers={"origin": ORIGIN}).status_code, 200)
                 baseline = browser.get("/api/dashboard/overview").json()["total"]
                 disabled = browser.post("/api/livekit/token", json={}).json()
@@ -100,7 +102,7 @@ class PostgresTests(unittest.TestCase):
                 self.assertEqual(browser.delete(base + "/recording", headers={"origin": ORIGIN}).status_code, 200)
                 self.assertFalse(list(Path(recordings).iterdir()))
                 self.assertEqual(browser.get(base + "/recording").status_code, 404)
-                self.assertEqual(browser.post("/api/dashboard/logout").status_code, 200)
+                self.assertEqual(browser.post("/api/auth/logout").status_code, 200)
                 self.assertEqual(browser.get(base + "/recording/download").status_code, 401)
 
                 async def complete_job():
@@ -119,7 +121,7 @@ class PostgresTests(unittest.TestCase):
                         await engine.dispose()
 
                 asyncio.run(complete_job())
-                browser.post("/api/dashboard/login", json={"key": "integration-dashboard-key"})
+                sign_in(browser)
                 self.assertEqual(browser.get(base + "/summary").json()["status"], "ready")
                 send("message", event_id="utterance-2", speaker="agent", content="Duplicate")
                 self.assertEqual(browser.get(base + "/summary").json()["status"], "ready")

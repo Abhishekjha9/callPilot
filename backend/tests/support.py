@@ -17,7 +17,7 @@ from dotenv import dotenv_values
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from backend.app.models import ALEX_ID
+from backend.app.models import ALEX_ID, DEFAULT_ORG_ID
 
 ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = str(Path(__file__).resolve().parents[1] / "alembic.ini")
@@ -33,7 +33,10 @@ def isolate_storage():
     os.environ.setdefault("RECORDING_DIR", str(SCRATCH / "recordings"))
     os.environ.setdefault("CALLPILOT_SECRET_FILE", str(SCRATCH / "integration-secrets.json"))
     os.environ.setdefault("CALLPILOT_SECRETS_KEY_FILE", str(SCRATCH / "keys" / "secrets.key"))
-    for name in ("RECORDING_DIR", "CALLPILOT_SECRET_FILE"):
+    os.environ.setdefault("CALLPILOT_MAIL_DIR", str(SCRATCH / "mail"))
+    os.environ.setdefault("CALLPILOT_SCRYPT_N", "1024")  # fast hashing in tests only; production uses 2**15
+    os.environ.setdefault("CALLPILOT_AUTH_RATE_SCALE", "1000")  # rate-limit tests set this back to 1
+    for name in ("RECORDING_DIR", "CALLPILOT_SECRET_FILE", "CALLPILOT_MAIL_DIR"):
         path = Path(os.environ[name]).resolve()
         if path == PRODUCTION_DATA or PRODUCTION_DATA in path.parents:
             raise RuntimeError(f"Refusing to run tests with {name} inside the production data directory.")
@@ -66,10 +69,13 @@ async def _truncate(url):
         async with engine.begin() as db:
             tables = [row[0] for row in await db.execute(text(
                 "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
-            )) if row[0] not in KEEP and row[0] != "agents"]
+            )) if row[0] not in KEEP and row[0] not in ("agents", "organizations")]
             if tables:
                 await db.execute(text("TRUNCATE " + ", ".join(f'"{name}"' for name in tables) + " CASCADE"))
             await db.execute(text("DELETE FROM agents WHERE id <> :alex"), {"alex": ALEX_ID})
+            await db.execute(text("DELETE FROM organizations WHERE id <> :default"), {"default": DEFAULT_ORG_ID})
+            await db.execute(text("UPDATE organizations SET max_concurrent_calls = NULL WHERE id = :default"),
+                             {"default": DEFAULT_ORG_ID})
     finally:
         await engine.dispose()
 
@@ -89,3 +95,41 @@ def reset_test_database():
             os.environ["DATABASE_URL"] = previous
     asyncio.run(_truncate(url))
     return url
+
+
+TEST_PASSWORD = "synthetic-test-password-1"
+
+
+def create_user(email, *, role="owner", organization_id=DEFAULT_ORG_ID, password=TEST_PASSWORD, name="Test user"):
+    """Create a user (and membership) directly in the test database. Returns the user id."""
+    from uuid import uuid4
+    from backend.app.auth import hash_password
+
+    isolate_storage()
+    user_id = uuid4()
+
+    async def run():
+        engine = create_async_engine(test_database_url())
+        try:
+            async with engine.begin() as db:
+                existing = await db.scalar(text("SELECT id FROM users WHERE lower(email) = lower(:email)"), {"email": email})
+                uid = existing or user_id
+                if existing is None:
+                    await db.execute(text("INSERT INTO users (id, email, name, password_hash) VALUES (:id, :email, :name, :hash)"),
+                                     {"id": uid, "email": email.lower(), "name": name, "hash": hash_password(password)})
+                if organization_id is not None:
+                    await db.execute(text("INSERT INTO memberships (organization_id, user_id, role) VALUES (:org, :id, :role) "
+                                          "ON CONFLICT (organization_id, user_id) DO UPDATE SET role = excluded.role"),
+                                     {"org": organization_id, "id": uid, "role": role})
+                return uid
+        finally:
+            await engine.dispose()
+    return asyncio.run(run())
+
+
+def sign_in(client, email="owner@example.test", *, role="owner", organization_id=DEFAULT_ORG_ID):
+    """Create the account if needed and sign the test client in. Returns the login response."""
+    create_user(email, role=role, organization_id=organization_id)
+    response = client.post("/api/auth/login", json={"email": email, "password": TEST_PASSWORD})
+    response.raise_for_status()
+    return response

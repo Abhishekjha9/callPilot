@@ -12,7 +12,8 @@ from .dashboard import CallRow, rows, serialize
 from .database import now
 from .lifecycle import sessions
 from .models import Agent, Call, Lead, LeadCall
-from .security import check_origin, dashboard_required
+from .auth import dashboard_required, tenant
+from .security import check_origin
 
 router = APIRouter(prefix="/api/leads", dependencies=[Depends(dashboard_required)])
 LeadStatus = Literal["new", "qualified", "interested", "follow_up", "converted", "not_interested"]
@@ -107,7 +108,7 @@ async def save_extracted_lead(db, call, analysis, messages):
     if lead and lead.manually_edited:
         return
     if lead is None:
-        lead = Lead(agent_id=call.agent_id)
+        lead = Lead(organization_id=call.organization_id, agent_id=call.agent_id)
         db.add(lead)
     for field, value in data.items():
         # Never erase a known detail (for example one captured by a live tool) with a missing extraction value.
@@ -117,14 +118,14 @@ async def save_extracted_lead(db, call, analysis, messages):
     lead.summary, lead.follow_up_required = analysis.summary, analysis.follow_up_required
     if not associated:
         await db.flush()
-        db.add(LeadCall(call_id=call.id, lead_id=lead.id))
+        db.add(LeadCall(organization_id=call.organization_id, call_id=call.id, lead_id=lead.id))
 
 
 @router.get("")
 async def index(request: Request, q: str = Query("", max_length=120), status: LeadStatus | None = None,
                 agent_id: UUID | None = None, sort: Literal["newest", "oldest", "updated"] = "newest",
                 page: int = Query(1, ge=1, le=100000), page_size: int = Query(20, ge=1, le=100)) -> LeadPage:
-    filters = []
+    filters = [Lead.organization_id == tenant(request)]
     if q := q.strip():
         filters.append(or_(*(field.icontains(q, autoescape=True) for field in
                              (Lead.name, Lead.email, Lead.phone, Lead.company, Lead.service, Lead.requirements))))
@@ -142,8 +143,9 @@ async def index(request: Request, q: str = Query("", max_length=120), status: Le
                         total=total, page=page, page_size=page_size)
 
 
-async def get_lead(db, lead_id, lock=False):
-    lead = await db.get(Lead, lead_id, with_for_update=lock)
+async def get_lead(db, lead_id, organization_id, lock=False):
+    query = select(Lead).where(Lead.id == lead_id, Lead.organization_id == organization_id)
+    lead = await db.scalar(query.with_for_update() if lock else query)
     if not lead:
         raise HTTPException(404, "Lead not found.")
     return lead
@@ -152,7 +154,7 @@ async def get_lead(db, lead_id, lock=False):
 @router.get("/{lead_id}")
 async def detail(request: Request, lead_id: UUID) -> LeadResult:
     async with sessions(request)() as db:
-        lead = await get_lead(db, lead_id)
+        lead = await get_lead(db, lead_id, tenant(request))
         return serialize_lead(lead, (await db.get(Agent, lead.agent_id)).name)
 
 
@@ -160,7 +162,7 @@ async def detail(request: Request, lead_id: UUID) -> LeadResult:
 async def edit(request: Request, lead_id: UUID, payload: LeadEdit) -> LeadResult:
     check_origin(request)
     async with sessions(request).begin() as db:
-        lead = await get_lead(db, lead_id, lock=True)
+        lead = await get_lead(db, lead_id, tenant(request), lock=True)
         for key, value in payload.model_dump().items():
             setattr(lead, key, value)
         lead.manually_edited = True
@@ -171,8 +173,8 @@ async def edit(request: Request, lead_id: UUID, payload: LeadEdit) -> LeadResult
 @router.get("/{lead_id}/calls")
 async def lead_calls(request: Request, lead_id: UUID) -> list[CallRow]:
     async with sessions(request)() as db:
-        await get_lead(db, lead_id)
+        await get_lead(db, lead_id, tenant(request))
         result = await db.execute(rows().join(LeadCall, LeadCall.call_id == Call.id).where(
-            LeadCall.lead_id == lead_id
+            LeadCall.lead_id == lead_id, Call.organization_id == tenant(request)
         ).order_by(Call.created_at.desc(), Call.id))
         return [serialize(row) for row in result]

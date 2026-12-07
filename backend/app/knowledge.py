@@ -13,7 +13,8 @@ from .agents import internal
 from .database import now
 from .lifecycle import sessions
 from .models import Agent, AgentKnowledge, Call, KnowledgeChunk, KnowledgeSource
-from .security import check_origin, dashboard_required
+from .auth import admin_required, dashboard_required, tenant
+from .security import check_origin
 
 router = APIRouter(prefix="/api/knowledge", dependencies=[Depends(dashboard_required)])
 MAX_UPLOAD = 8 * 1024 * 1024
@@ -92,8 +93,17 @@ class SourceDetail(SourceResult):
     agent_ids: list[UUID]
 
 
+async def own_source(db, source_id, organization_id, lock=None):
+    query = select(KnowledgeSource).where(KnowledgeSource.id == source_id, KnowledgeSource.organization_id == organization_id)
+    source = await db.scalar(query.with_for_update(**lock) if lock is not None else query)
+    if not source:
+        raise HTTPException(404, "Knowledge source not found.")
+    return source
+
+
 async def source_upload(request, name, filename, faq, source_id=None):
     check_origin(request)
+    organization_id = tenant(request)
     if not name.strip():
         raise HTTPException(422, "Enter a source name.")
     filename = PurePath(filename.replace("\\", "/")).name
@@ -107,14 +117,13 @@ async def source_upload(request, name, filename, faq, source_id=None):
     kind, pieces = await parse_document(bytes(data), filename, faq)
     async with sessions(request).begin() as db:
         if source_id:
-            source = await db.get(KnowledgeSource, source_id, with_for_update=True)
-            if not source:
-                raise HTTPException(404, "Knowledge source not found.")
+            source = await own_source(db, source_id, organization_id, lock={})
             source.revision += 1
             source.name, source.filename, source.kind, source.size_bytes = name.strip(), filename, kind, len(data)
             source.updated_at = now()
         else:
-            source = KnowledgeSource(name=name.strip(), filename=filename, kind=kind, size_bytes=len(data))
+            source = KnowledgeSource(organization_id=organization_id, name=name.strip(), filename=filename, kind=kind,
+                                     size_bytes=len(data))
             db.add(source)
         await db.flush()
         db.add_all([KnowledgeChunk(source_id=source.id, revision=source.revision, position=index, content=content)
@@ -126,16 +135,17 @@ async def source_upload(request, name, filename, faq, source_id=None):
 async def list_sources(request: Request) -> list[SourceResult]:
     async with sessions(request)() as db:
         return [SourceResult.model_validate(row) for row in await db.scalars(
-            select(KnowledgeSource).order_by(KnowledgeSource.updated_at.desc(), KnowledgeSource.id))]
+            select(KnowledgeSource).where(KnowledgeSource.organization_id == tenant(request))
+            .order_by(KnowledgeSource.updated_at.desc(), KnowledgeSource.id))]
 
 
-@router.post("", status_code=201)
+@router.post("", status_code=201, dependencies=[Depends(admin_required)])
 async def upload(request: Request, name: str = Query(max_length=150), filename: str = Query(max_length=180),
                  faq: bool = False) -> SourceResult:
     return await source_upload(request, name, filename, faq)
 
 
-@router.put("/{source_id}")
+@router.put("/{source_id}", dependencies=[Depends(admin_required)])
 async def replace(request: Request, source_id: UUID, name: str = Query(max_length=150),
                   filename: str = Query(max_length=180), faq: bool = False) -> SourceResult:
     return await source_upload(request, name, filename, faq, source_id)
@@ -144,9 +154,7 @@ async def replace(request: Request, source_id: UUID, name: str = Query(max_lengt
 @router.get("/{source_id}")
 async def detail(request: Request, source_id: UUID) -> SourceDetail:
     async with sessions(request)() as db:
-        source = await db.get(KnowledgeSource, source_id)
-        if not source:
-            raise HTTPException(404, "Knowledge source not found.")
+        source = await own_source(db, source_id, tenant(request))
         preview = list(await db.scalars(select(KnowledgeChunk.content).where(
             KnowledgeChunk.source_id == source_id, KnowledgeChunk.revision == source.revision
         ).order_by(KnowledgeChunk.position).limit(3)))
@@ -159,17 +167,17 @@ class Assignment(BaseModel):
     agent_ids: list[UUID] = Field(max_length=100)
 
 
-@router.put("/{source_id}/agents")
+@router.put("/{source_id}/agents", dependencies=[Depends(admin_required)])
 async def assign(request: Request, source_id: UUID, payload: Assignment):
     check_origin(request)
+    organization_id = tenant(request)
     async with sessions(request).begin() as db:
-        source = await db.get(KnowledgeSource, source_id, with_for_update={"key_share": True})
-        if not source:
-            raise HTTPException(404, "Knowledge source not found.")
+        await own_source(db, source_id, organization_id, lock={"key_share": True})
         assigned = set(await db.scalars(select(AgentKnowledge.agent_id).where(AgentKnowledge.source_id == source_id)))
         requested = set(payload.agent_ids)
         agents = {agent.id: agent for agent in await db.scalars(
-            select(Agent).where(Agent.id.in_(assigned | requested)).order_by(Agent.id).with_for_update()
+            select(Agent).where(Agent.id.in_(assigned | requested), Agent.organization_id == organization_id)
+            .order_by(Agent.id).with_for_update()
         )}
         if any(agent_id not in agents or agents[agent_id].archived_at for agent_id in requested):
             raise HTTPException(422, "Select agents that are not archived.")
@@ -184,20 +192,18 @@ async def assign(request: Request, source_id: UUID, payload: Assignment):
         await db.execute(delete(AgentKnowledge).where(
             AgentKnowledge.source_id == source_id, AgentKnowledge.agent_id.in_(removal)
         ))
-        db.add_all([AgentKnowledge(source_id=source_id, agent_id=agent_id) for agent_id in addition])
+        db.add_all([AgentKnowledge(organization_id=organization_id, source_id=source_id, agent_id=agent_id)
+                    for agent_id in addition])
         for agent_id in addition | removal:
             agents[agent_id].updated_at = now()
     return {"agent_ids": sorted((assigned - removal) | addition)}
 
 
-@router.delete("/{source_id}")
+@router.delete("/{source_id}", dependencies=[Depends(admin_required)])
 async def remove(request: Request, source_id: UUID):
     check_origin(request)
     async with sessions(request).begin() as db:
-        source = await db.get(KnowledgeSource, source_id, with_for_update=True)
-        if not source:
-            raise HTTPException(404, "Knowledge source not found.")
-        await db.delete(source)
+        await db.delete(await own_source(db, source_id, tenant(request), lock={}))
     return {"status": "deleted"}
 
 
@@ -205,7 +211,7 @@ class Lookup(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
 
 
-async def search(db, revisions: dict, query: str):
+async def search(db, organization_id, revisions: dict, query: str):
     words = list(dict.fromkeys(re.findall(r"[a-z0-9]{3,40}", query.lower())))
     terms = [word for word in words if word not in STOPWORDS][:16]
     if not terms or not revisions:
@@ -216,6 +222,7 @@ async def search(db, revisions: dict, query: str):
         KnowledgeSource, KnowledgeSource.id == KnowledgeChunk.source_id
     ).where(
         tuple_(KnowledgeChunk.source_id, KnowledgeChunk.revision).in_(pairs),
+        KnowledgeSource.organization_id == organization_id,  # a snapshot can only ever read its own tenant's sources
         KnowledgeChunk.search_vector.op("@@")(query),
     ).order_by(func.ts_rank_cd(KnowledgeChunk.search_vector, query).desc(), KnowledgeChunk.id).limit(3))
     return [{"source": name, "text": content[:1400]} for name, content in result]
@@ -227,4 +234,4 @@ async def retrieve(request: Request, room: str, payload: Lookup):
         call = await db.scalar(select(Call).where(Call.livekit_room_name == room))
         if not call or call.ended_at:
             raise HTTPException(404, "Active call not found.")
-        return await search(db, (call.agent_snapshot or {}).get("knowledge", {}), payload.query)
+        return await search(db, call.organization_id, (call.agent_snapshot or {}).get("knowledge", {}), payload.query)

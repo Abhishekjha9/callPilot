@@ -21,7 +21,7 @@ from backend.app.database import now, open_database
 from backend.app.main import app
 from backend.app.models import Appointment, Call, PendingAction
 from backend.app.tools import expire_holds
-from backend.tests.support import reset_test_database
+from backend.tests.support import TEST_PASSWORD, create_user, reset_test_database, sign_in
 
 ZONE = "Asia/Kolkata"
 
@@ -62,7 +62,7 @@ class SlotConcurrencyTests(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.port}"
         self.dashboard = httpx.Client(base_url=self.base, timeout=15)
         self.addCleanup(self.dashboard.close)
-        self.dashboard.post("/api/dashboard/login", json={"key": "concurrency-dashboard"}).raise_for_status()
+        sign_in(self.dashboard)
         agent = self.dashboard.post("/api/agents", json={
             "name": "Race", "organization": "Synthetic Clinic", "system_prompt": "Book visits.", "greeting": "Hi.",
             "voice": "en_US-lessac-medium",
@@ -143,7 +143,7 @@ class SlotConcurrencyTests(unittest.TestCase):
         async def overlap(db):
             held = await db.scalar(select(PendingAction).where(PendingAction.status == "pending"))
             other = await db.scalar(select(Call).where(Call.id != held.call_id).limit(1)) or await db.get(Call, held.call_id)
-            db.add(PendingAction(call_id=other.id, agent_id=held.agent_id, idempotency_key="direct-" + uuid4().hex,
+            db.add(PendingAction(organization_id=held.organization_id, call_id=other.id, agent_id=held.agent_id, idempotency_key="direct-" + uuid4().hex,
                                  payload={}, summary="direct", starts_at=held.starts_at + timedelta(minutes=10),
                                  ends_at=held.ends_at + timedelta(minutes=10), expires_at=now() + timedelta(minutes=2)))
             await db.flush()

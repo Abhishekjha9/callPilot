@@ -30,7 +30,8 @@ from .secretbox import KeyUnavailable, SecretCorrupted, SecretStore
 from .database import now
 from .lifecycle import sessions
 from .models import Delivery, DeliveryAttempt, InboundReceipt, Integration, IntegrationEvent
-from .security import check_origin, dashboard_required
+from .auth import admin_required, tenant
+from .security import check_origin
 
 log = logging.getLogger("callpilot.integrations")
 EVENT_KINDS = ("appointment.booked", "appointment.cancelled", "appointment.rescheduled", "lead.captured", "call.ended")
@@ -42,7 +43,8 @@ REQUEST_TIMEOUT = 5
 SIGNATURE_TOLERANCE = 300
 INBOUND_LIMIT = 64 * 1024
 
-router = APIRouter(prefix="/api/integrations", dependencies=[Depends(dashboard_required)])
+# Integrations hold delivery secrets, so the whole API is limited to admins of the active organization.
+router = APIRouter(prefix="/api/integrations", dependencies=[Depends(admin_required)])
 inbound = APIRouter(prefix="/api/webhooks")
 
 
@@ -86,17 +88,20 @@ def verify(secret: str, timestamp: str, body: bytes, signature: str, *, current:
 
 # --- Outbox --------------------------------------------------------------------------------------------------
 
-async def emit(db, kind: str, payload: dict, *, only: UUID | None = None):
-    """Record an event and its deliveries in the caller's transaction (transactional outbox)."""
-    event = IntegrationEvent(kind=kind, payload=payload)
+async def emit(db, organization_id: UUID, kind: str, payload: dict, *, only: UUID | None = None):
+    """Record an event and its deliveries in the caller's transaction (transactional outbox).
+
+    Events fan out only to integrations of the organization that owns the change."""
+    event = IntegrationEvent(organization_id=organization_id, kind=kind, payload=payload)
     db.add(event)
     await db.flush()
-    query = select(Integration).where(Integration.active.is_(True))
+    query = select(Integration).where(Integration.organization_id == organization_id, Integration.active.is_(True))
     if only is not None:
-        query = select(Integration).where(Integration.id == only)
+        query = select(Integration).where(Integration.organization_id == organization_id, Integration.id == only)
     for integration in await db.scalars(query):
         if only is not None or kind in integration.events:
-            db.add(Delivery(event_id=event.id, integration_id=integration.id, next_attempt_at=now()))
+            db.add(Delivery(organization_id=organization_id, event_id=event.id, integration_id=integration.id,
+                            next_attempt_at=now()))
     return event
 
 
@@ -260,7 +265,8 @@ def serialize(integration, store):
 async def list_integrations(request: Request) -> list[IntegrationResult]:
     store = CredentialStore()
     async with sessions(request)() as db:
-        return [serialize(i, store) for i in await db.scalars(select(Integration).order_by(Integration.name, Integration.id))]
+        return [serialize(i, store) for i in await db.scalars(select(Integration).where(
+            Integration.organization_id == tenant(request)).order_by(Integration.name, Integration.id))]
 
 
 @router.post("", status_code=201)
@@ -269,7 +275,7 @@ async def create_integration(request: Request, payload: IntegrationInput) -> Int
     store = CredentialStore()
     signing, inbound_secret = token_urlsafe(32), token_urlsafe(32)
     async with sessions(request).begin() as db:
-        integration = Integration(name=payload.name, kind=payload.kind, url=str(payload.url), events=payload.events,
+        integration = Integration(organization_id=tenant(request), name=payload.name, kind=payload.kind, url=str(payload.url), events=payload.events,
                                   active=payload.active, inbound_enabled=payload.inbound_enabled,
                                   auth_header=payload.auth_header)
         db.add(integration)
@@ -280,8 +286,9 @@ async def create_integration(request: Request, payload: IntegrationInput) -> Int
     return IntegrationCreated(**result.model_dump(), signing_secret=signing, inbound_secret=inbound_secret)
 
 
-async def get_integration(db, integration_id, lock=False):
-    integration = await db.get(Integration, integration_id, with_for_update=lock)
+async def get_integration(db, integration_id, organization_id, lock=False):
+    query = select(Integration).where(Integration.id == integration_id, Integration.organization_id == organization_id)
+    integration = await db.scalar(query.with_for_update() if lock else query)
     if integration is None:
         raise HTTPException(404, "Integration not found.")
     return integration
@@ -292,7 +299,7 @@ async def update_integration(request: Request, integration_id: UUID, payload: In
     check_origin(request)
     store = CredentialStore()
     async with sessions(request).begin() as db:
-        integration = await get_integration(db, integration_id, lock=True)
+        integration = await get_integration(db, integration_id, tenant(request), lock=True)
         for key in ("name", "kind", "events", "active", "inbound_enabled", "auth_header"):
             setattr(integration, key, getattr(payload, key))
         integration.url, integration.updated_at = str(payload.url), now()
@@ -307,7 +314,7 @@ async def rotate(request: Request, integration_id: UUID) -> IntegrationCreated:
     store = CredentialStore()
     signing, inbound_secret = token_urlsafe(32), token_urlsafe(32)
     async with sessions(request).begin() as db:
-        integration = await get_integration(db, integration_id, lock=True)
+        integration = await get_integration(db, integration_id, tenant(request), lock=True)
         store.put(integration.id, signing=signing, inbound=inbound_secret)
         integration.updated_at = now()
         return IntegrationCreated(**serialize(integration, store).model_dump(), signing_secret=signing,
@@ -318,8 +325,8 @@ async def rotate(request: Request, integration_id: UUID) -> IntegrationCreated:
 async def send_test(request: Request, integration_id: UUID):
     check_origin(request)
     async with sessions(request).begin() as db:
-        await get_integration(db, integration_id)
-        event = await emit(db, "integration.test", {"message": "CallPilot test event", "synthetic": True}, only=integration_id)
+        await get_integration(db, integration_id, tenant(request))
+        event = await emit(db, tenant(request), "integration.test", {"message": "CallPilot test event", "synthetic": True}, only=integration_id)
         return {"event_id": str(event.id)}
 
 
@@ -375,7 +382,7 @@ def delivery_row(delivery, kind, name):
 async def deliveries(request: Request, status: Literal["pending", "delivering", "succeeded", "dead"] | None = None,
                      integration_id: UUID | None = None, page: int = Query(1, ge=1, le=100000),
                      page_size: int = Query(25, ge=1, le=100)) -> DeliveryPage:
-    filters = []
+    filters = [Delivery.organization_id == tenant(request)]
     if status:
         filters.append(Delivery.status == status)
     if integration_id:
@@ -390,7 +397,8 @@ async def deliveries(request: Request, status: Literal["pending", "delivering", 
 @router.get("/deliveries/{delivery_id}")
 async def delivery_detail(request: Request, delivery_id: UUID) -> DeliveryDetail:
     async with sessions(request)() as db:
-        row = (await db.execute(delivery_query().where(Delivery.id == delivery_id))).first()
+        row = (await db.execute(delivery_query().where(Delivery.id == delivery_id,
+                                                       Delivery.organization_id == tenant(request)))).first()
         if row is None:
             raise HTTPException(404, "Delivery not found.")
         attempts = await db.scalars(select(DeliveryAttempt).where(DeliveryAttempt.delivery_id == delivery_id)
@@ -405,7 +413,8 @@ async def retry_delivery(request: Request, delivery_id: UUID) -> DeliveryRow:
     """Requeue a dead-lettered delivery. The receiver de-duplicates with the unchanged idempotency key."""
     check_origin(request)
     async with sessions(request).begin() as db:
-        delivery = await db.get(Delivery, delivery_id, with_for_update=True)
+        delivery = await db.scalar(select(Delivery).where(
+            Delivery.id == delivery_id, Delivery.organization_id == tenant(request)).with_for_update())
         if delivery is None:
             raise HTTPException(404, "Delivery not found.")
         if delivery.status != "dead":

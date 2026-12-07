@@ -18,6 +18,7 @@ from .integrations import deliver_due
 from .tools import expire_holds
 from .lifecycle import OPEN, close_call
 from .leads import LeadDraft, save_extracted_lead
+from .organizations import record_usage
 from .models import Call, Recording, Summary, SummaryJob, Transcript
 from .storage_guard import enforce_environment, maintain_recordings
 
@@ -129,6 +130,7 @@ async def process_job(factory):
             call = await db.get(Call, call_id)
             if call:
                 await save_extracted_lead(db, call, result, messages)
+                await record_usage(db, call.organization_id, "summary", 1, f"summary:{call_id}", call_id=call_id)
             job.status, job.error = "ready", None
         elif defer:
             job.status, job.available_at = "queued", now() + timedelta(seconds=4)

@@ -10,9 +10,17 @@ export class ApiError extends Error {
   }
 }
 
+let expectedOrganization: string | null = null;
+
+export function expectOrganization(id: string | null) {
+  expectedOrganization = id;
+}
+
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (expectedOrganization) headers.set("X-CallPilot-Organization", expectedOrganization);
   const response = await fetch(API + "/api" + path, {
-    ...options, credentials: "include", cache: "no-store",
+    ...options, headers, credentials: "include", cache: "no-store",
     signal: options.signal ?? AbortSignal.timeout(10000),
   });
   if (!response.ok) {

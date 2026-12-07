@@ -15,7 +15,7 @@ from backend.app.confirmation import classify
 from backend.app.database import now, open_database
 from backend.app.main import app
 from backend.app.models import Appointment, PendingAction, ToolExecution
-from backend.tests.support import reset_test_database
+from backend.tests.support import TEST_PASSWORD, create_user, reset_test_database, sign_in
 
 UTC = timezone.utc
 NY = scheduling.Settings("America/New_York", 30, 0, 365)
@@ -93,7 +93,7 @@ class ToolFlowTests(unittest.TestCase):
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
         self.service = {"Authorization": "Bearer tools-test-service"}
-        self.body(self.client.post("/api/dashboard/login", json={"key": "tools-test-dashboard"}))
+        sign_in(self.client)
         self.agent = self.create_agent("Scheduler", self.TOOLS)
         self.configure(self.agent["id"])
         self.day = (datetime.now(scheduling.zone("Asia/Kolkata")) + timedelta(days=2)).date()
@@ -244,7 +244,7 @@ class ToolFlowTests(unittest.TestCase):
 
         async def overlap(db):
             existing = await db.get(Appointment, UUID(booked["appointment_id"]))
-            db.add(Appointment(agent_id=existing.agent_id, starts_at=existing.starts_at + timedelta(minutes=15),
+            db.add(Appointment(organization_id=existing.organization_id, agent_id=existing.agent_id, starts_at=existing.starts_at + timedelta(minutes=15),
                                ends_at=existing.ends_at + timedelta(minutes=15), timezone="Asia/Kolkata",
                                idempotency_key="direct-" + uuid4().hex))
             await db.flush()

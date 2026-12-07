@@ -11,31 +11,12 @@ from .database import now
 from .lifecycle import sessions
 from .models import Agent, Call, Recording, Summary, SummaryJob, Transcript
 from .recordings import LocalRecordingStorage, retention_days
-from .security import COOKIE, check_origin, dashboard_cookie, dashboard_required, matches
+from .auth import dashboard_required, tenant
+from .security import check_origin
 
 router = APIRouter(prefix="/api")
 ADMIN = [Depends(dashboard_required)]
 Status = Literal["connecting", "active", "completed", "failed", "interrupted"]
-
-
-class Login(BaseModel):
-    key: str = Field(max_length=256)
-
-
-@router.post("/dashboard/login")
-def login(request: Request, response: Response, payload: Login):
-    check_origin(request)
-    if not matches(payload.key, os.getenv("DASHBOARD_KEY", "")):
-        raise HTTPException(401, "Invalid dashboard key.")
-    response.set_cookie(COOKIE, dashboard_cookie(), max_age=28800, httponly=True, samesite="strict", path="/api")
-    return {"signedIn": True}
-
-
-@router.post("/dashboard/logout")
-def logout(request: Request, response: Response):
-    check_origin(request)
-    response.delete_cookie(COOKIE, path="/api")
-    return {"signedIn": False}
 
 
 @router.get("/dashboard/settings", dependencies=ADMIN)
@@ -155,7 +136,9 @@ async def calls(request: Request, q: str = Query("", max_length=120), status: St
                 page: int = Query(1, ge=1, le=100000), page_size: int = Query(20, ge=1, le=100)):
     if start and end and start > end:
         raise HTTPException(422, "Start date must be on or before end date.")
-    clauses = [Call.agent_id == agent_id] if agent_id else []
+    clauses = [Call.organization_id == tenant(request)]
+    if agent_id:
+        clauses.append(Call.agent_id == agent_id)
     if q := q.strip():
         clauses.append(or_(cast(Call.id, Agent.name.type).icontains(q, autoescape=True),
                            Agent.name.icontains(q, autoescape=True)))
@@ -170,7 +153,7 @@ async def calls(request: Request, q: str = Query("", max_length=120), status: St
     order = {"newest": [Call.created_at.desc()], "oldest": [Call.created_at],
              "longest": [Call.duration_seconds.desc(), Call.created_at.desc()]}[sort]
     async with sessions(request)() as db:
-        total = await db.scalar(select(func.count()).select_from(Call).join(Agent).where(*clauses))
+        total = await db.scalar(select(func.count()).select_from(Call).join(Agent, Agent.id == Call.agent_id).where(*clauses))
         result = await db.execute(rows().where(*clauses).order_by(*order, Call.id)
                                   .offset((page - 1) * page_size).limit(page_size))
         return CallPage(items=[serialize(row) for row in result], total=total, page=page, page_size=page_size)
@@ -179,21 +162,21 @@ async def calls(request: Request, q: str = Query("", max_length=120), status: St
 @router.get("/calls/{call_id}", dependencies=ADMIN)
 async def detail(request: Request, call_id: UUID) -> CallRow:
     async with sessions(request)() as db:
-        row = (await db.execute(rows().where(Call.id == call_id))).one_or_none()
+        row = (await db.execute(rows().where(Call.id == call_id, Call.organization_id == tenant(request)))).one_or_none()
         if row is None:
             raise HTTPException(404, "Call not found.")
         return serialize(row)
 
 
-async def require_call(db, call_id):
-    if not await db.get(Call, call_id):
+async def require_call(db, call_id, organization_id):
+    if not await db.scalar(select(Call.id).where(Call.id == call_id, Call.organization_id == organization_id)):
         raise HTTPException(404, "Call not found.")
 
 
 @router.get("/calls/{call_id}/transcript", dependencies=ADMIN)
 async def transcript(request: Request, call_id: UUID) -> list[TranscriptRow]:
     async with sessions(request)() as db:
-        await require_call(db, call_id)
+        await require_call(db, call_id, tenant(request))
         return [TranscriptRow.model_validate(row) for row in await db.scalars(
             select(Transcript).where(Transcript.call_id == call_id, Transcript.is_final.is_(True))
             .order_by(Transcript.timestamp, Transcript.sequence_number)
@@ -203,7 +186,7 @@ async def transcript(request: Request, call_id: UUID) -> list[TranscriptRow]:
 @router.get("/calls/{call_id}/summary", dependencies=ADMIN)
 async def summary(request: Request, call_id: UUID) -> SummaryResult:
     async with sessions(request)() as db:
-        await require_call(db, call_id)
+        await require_call(db, call_id, tenant(request))
         job = await db.get(SummaryJob, call_id)
         if not job:
             return SummaryResult(status="waiting")
@@ -215,21 +198,23 @@ async def summary(request: Request, call_id: UUID) -> SummaryResult:
 async def retry_summary(request: Request, call_id: UUID):
     check_origin(request)
     async with sessions(request).begin() as db:
-        job = await db.get(SummaryJob, call_id, with_for_update=True)
+        job = await db.scalar(select(SummaryJob).where(
+            SummaryJob.call_id == call_id, SummaryJob.organization_id == tenant(request)).with_for_update())
         if not job or job.status != "failed":
             raise HTTPException(409, "Only failed summaries can be retried.")
         job.status, job.error, job.attempts, job.available_at = "queued", None, 0, now()
     return {"status": "queued"}
 
 
-async def recent(db):
-    return [serialize(row) for row in await db.execute(rows().order_by(Call.created_at.desc(), Call.id).limit(8))]
+async def recent(db, organization_id):
+    return [serialize(row) for row in await db.execute(rows().where(Call.organization_id == organization_id)
+                                                        .order_by(Call.created_at.desc(), Call.id).limit(8))]
 
 
 @router.get("/dashboard/activity", dependencies=ADMIN)
 async def activity(request: Request) -> list[CallRow]:
     async with sessions(request)() as db:
-        return await recent(db)
+        return await recent(db, tenant(request))
 
 
 @router.get("/dashboard/overview", dependencies=ADMIN)
@@ -237,18 +222,19 @@ async def overview(request: Request, days: int = Query(14, ge=1, le=90)) -> Over
     today = now().date()
     first = today - timedelta(days=days - 1)
     terminal = Call.ended_at.is_not(None) & Call.started_at.is_not(None)
+    mine = Call.organization_id == tenant(request)
     async with sessions(request)() as db:
         total, completed, bad, avg, seconds, today_count = (await db.execute(select(
             func.count(), func.count().filter(Call.status == "completed"),
             func.count().filter(Call.status.in_(("failed", "interrupted"))),
             func.avg(Call.duration_seconds).filter(terminal), func.sum(Call.duration_seconds).filter(terminal),
             func.count().filter(Call.created_at >= midnight(today)),
-        ).select_from(Call))).one()
+        ).select_from(Call).where(mine))).one()
         day = cast(func.timezone("UTC", Call.created_at), Date)
         volume = dict((await db.execute(select(day, func.count()).where(
-            Call.created_at >= midnight(first)
+            mine, Call.created_at >= midnight(first)
         ).group_by(day))).all())
         daily = [DayCount(date=d, calls=volume.get(d, 0)) for d in
                  (first + timedelta(days=i) for i in range(days))]
         return Overview(total=total, completed=completed, unsuccessful=bad, average_duration_seconds=float(avg or 0),
-                        conversation_seconds=seconds or 0, today=today_count, daily=daily, recent=await recent(db))
+                        conversation_seconds=seconds or 0, today=today_count, daily=daily, recent=await recent(db, tenant(request)))

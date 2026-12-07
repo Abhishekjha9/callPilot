@@ -21,7 +21,7 @@ from backend.app.database import now, open_database
 from backend.app.models import Agent, Call, Recording, StorageClaim
 from backend.app.storage_guard import (MARKER, ORPHANS, UnsafeEnvironment, database_identity, enforce_environment,
                                        environment_problems, maintain_recordings)
-from backend.tests.support import reset_test_database
+from backend.tests.support import TEST_PASSWORD, create_user, reset_test_database, sign_in
 
 SYNTHETIC_AUDIO = b"synthetic audio bytes"
 
@@ -184,12 +184,12 @@ class RecordingIsolationTests(unittest.TestCase):
     async def _old_recording(self, factory, key, days=400):
         async with factory.begin() as db:
             agent = await db.scalar(select(Agent).limit(1))
-            call = Call(agent_id=agent.id, agent_snapshot={}, livekit_room_name="room-" + uuid4().hex,
+            call = Call(organization_id=agent.organization_id, agent_id=agent.id, agent_snapshot={}, livekit_room_name="room-" + uuid4().hex,
                         participant_identity="caller-" + uuid4().hex, status="completed",
                         recording_status="ready", recording_consent="granted", ended_at=now() - timedelta(days=days))
             db.add(call)
             await db.flush()
-            db.add(Recording(call_id=call.id, status="ready", storage_path=key, mime_type="audio/webm",
+            db.add(Recording(organization_id=call.organization_id, call_id=call.id, status="ready", storage_path=key, mime_type="audio/webm",
                              size_bytes=len(SYNTHETIC_AUDIO), created_at=now() - timedelta(days=days)))
 
 
@@ -203,7 +203,7 @@ class RecordingIsolationTests(unittest.TestCase):
         env = {"LIVEKIT_URL": "ws://127.0.0.1:7880", "LIVEKIT_API_KEY": "isolation-key",
                "LIVEKIT_API_SECRET": "isolation-secret-with-sufficient-length", "DASHBOARD_KEY": "isolation-dashboard"}
         with patch.dict(os.environ, env), TestClient(app) as client:
-            client.post("/api/dashboard/login", json={"key": "isolation-dashboard"}).raise_for_status()
+            sign_in(client)
             rows = {row["id"]: row for row in client.get("/api/calls?page_size=50").json()["items"]}
             keys = self.run_async(lambda factory: self._keys(factory))
             for call_id, key in keys.items():
@@ -254,7 +254,7 @@ class RecordingIsolationTests(unittest.TestCase):
         env = {"LIVEKIT_URL": "ws://127.0.0.1:7880", "LIVEKIT_API_KEY": "isolation-key",
                "LIVEKIT_API_SECRET": "isolation-secret-with-sufficient-length", "DASHBOARD_KEY": "isolation-dashboard"}
         with patch.dict(os.environ, env), TestClient(app) as client:
-            client.post("/api/dashboard/login", json={"key": "isolation-dashboard"}).raise_for_status()
+            sign_in(client)
             row = client.get(f"/api/calls/{lost}").json()
             self.assertEqual((row["recording_status"], row["recording_unavailable_reason"], row["recording_file_available"]),
                              ("unavailable", "Synthetic loss.", None))

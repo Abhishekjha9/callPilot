@@ -16,7 +16,7 @@ import uvicorn
 
 from backend.app import scheduling
 from backend.app.main import app
-from backend.tests.support import reset_test_database
+from backend.tests.support import TEST_PASSWORD, create_user, reset_test_database, sign_in
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "voice-agent"))
 from toolkit import Scheduler, ToolSession  # noqa: E402
@@ -65,7 +65,7 @@ class ConversationTests(unittest.TestCase):
         # One server process owns the app's lifespan and database engine; the test talks to it over HTTP.
         self.client = httpx.Client(base_url=f"http://127.0.0.1:{self.port}", timeout=10)
         self.addCleanup(self.client.close)
-        self.client.post("/api/dashboard/login", json={"key": "conversation-dashboard"}).raise_for_status()
+        sign_in(self.client)
         agent = self.client.post("/api/agents", json={
             "name": "Booker", "organization": "Synthetic Clinic", "system_prompt": "Book visits.", "greeting": "Hi.",
             "voice": "en_US-lessac-medium", "tools": ["capture_lead", "check_availability", "confirm_appointment",

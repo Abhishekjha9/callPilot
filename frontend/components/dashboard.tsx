@@ -2,46 +2,40 @@
 
 import Link from "next/link";
 import { useParams, usePathname } from "next/navigation";
-import { useState, type FormEvent, type ReactNode } from "react";
-import { API, RECORDING_MISSING, api, duration, formatDate, label, recordingMissing, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { API, RECORDING_MISSING, api, duration, expectOrganization, formatDate, label, recordingMissing, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
+import { Account, OrganizationControls, type Session } from "./account";
 import { ToolActivityPanel } from "./appointment-studio";
 
 const links = [
   ["/dashboard", "Overview"], ["/dashboard/calls", "Calls"],
   ["/dashboard/analytics", "Analytics"], ["/dashboard/agents", "Agents"],
   ["/dashboard/knowledge", "Knowledge"], ["/dashboard/leads", "Leads"], ["/dashboard/appointments", "Appointments"],
-  ["/dashboard/integrations", "Integrations"], ["/dashboard/settings", "Settings"],
+  ["/dashboard/integrations", "Integrations"], ["/dashboard/organization", "Organization"], ["/dashboard/settings", "Settings"],
 ];
 
 export function DashboardShell({ children }: { children: ReactNode }) {
   const nav = usePathname();
-  const session = useResource<AppSettings>("/dashboard/settings");
-  const [key, setKey] = useState("");
+  const session = useResource<Session>("/auth/me");
+  const [changed, setChanged] = useState<Session | null>();
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  async function login(event: FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      await api("/dashboard/login", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key }),
-      });
-      setKey("");
-      session.reload();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Sign-in failed.");
-    } finally {
-      setBusy(false);
-    }
-  }
+  const current = changed === undefined ? session.data : changed;
+  const orgId = current?.organization?.id ?? null;
+  const [readyOrg, setReadyOrg] = useState<string | null>(null);
+  useEffect(() => {
+    expectOrganization(orgId);
+    return () => expectOrganization(null);
+  }, [orgId]);
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => setReadyOrg(orgId));
+    return () => cancelAnimationFrame(frame);
+  }, [orgId]);
 
   async function logout() {
     setError("");
     try {
-      await api("/dashboard/logout", { method: "POST" });
-      session.reload();
+      await api("/auth/logout", { method: "POST" });
+      setChanged(null);
     } catch {
       setError("Could not sign out. Try again.");
     }
@@ -51,25 +45,21 @@ export function DashboardShell({ children }: { children: ReactNode }) {
     <aside className="dash-sidebar">
       <Link className="brand" href="/"><span className="mark" aria-hidden="true">◈</span> CallPilot <span>AI</span></Link>
       <nav aria-label="Dashboard">
-        {links.map(([href, name]) => {
+        {current?.organization && links.filter(([href]) => href !== "/dashboard/integrations" || current.organization?.role !== "member").map(([href, name]) => {
           const current = href === "/dashboard" ? nav === href : nav.startsWith(href);
           return <Link key={href} href={href} aria-current={current ? "page" : undefined}>{name}</Link>;
         })}
       </nav>
       <Link className="secondary" href="/">Voice workspace</Link>
-      {session.data && <button className="secondary" onClick={logout}>Sign out</button>}
+      {current && <><OrganizationControls session={current} changed={setChanged} /><p>{current.user.email}</p></>}
+      {current && <button className="secondary" onClick={logout}>Sign out</button>}
     </aside>
     <main className="dash-main">
       {error && <p className="dash-error" role="alert">{error}</p>}
-      {session.data ? children : session.status === 401 ? <section className="dash-card login">
-        <h1>Sign in to CallPilot</h1>
-        <p>Enter the dashboard key configured on this computer to view call history and recordings.</p>
-        <form onSubmit={login}>
-          <label htmlFor="dashboard-key">Dashboard key</label>
-          <input id="dashboard-key" type="password" autoComplete="current-password" value={key} required onChange={e => setKey(e.target.value)} />
-          <button className="primary" disabled={busy} type="submit">{busy ? "Signing in…" : "Sign in"}</button>
-        </form>
-      </section> : <Notice error={session.error} retry={session.reload} />}
+      {current?.organization ? readyOrg !== orgId ? <Notice /> : <div key={current.organization.id + ":" + current.user.id + ":" + current.organization.role}>{children}</div>
+        : current ? <Notice>Choose or create an organization to continue.</Notice>
+        : current === null || session.status === 401 ? <Account complete={setChanged} />
+        : <Notice error={session.error} retry={session.reload} />}
     </main>
   </div>;
 }

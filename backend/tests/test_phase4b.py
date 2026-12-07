@@ -21,8 +21,8 @@ from backend.app import integrations
 from backend.app.database import now, open_database
 from backend.app.integrations import CredentialStore, backoff, deliver_due, emit, sign, verify
 from backend.app.main import app
-from backend.app.models import Delivery, IntegrationEvent
-from backend.tests.support import reset_test_database
+from backend.app.models import DEFAULT_ORG_ID, Delivery, IntegrationEvent
+from backend.tests.support import TEST_PASSWORD, create_user, reset_test_database, sign_in
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from mock_webhook_receiver import Receiver  # noqa: E402
@@ -69,7 +69,7 @@ class WorkflowTests(unittest.TestCase):
         self.client = TestClient(app)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
-        self.body(self.client.post("/api/dashboard/login", json={"key": "flow-dashboard"}))
+        sign_in(self.client)
 
     def body(self, response, status=200):
         self.assertEqual(response.status_code, status, response.text)
@@ -198,7 +198,7 @@ class WorkflowTests(unittest.TestCase):
         async def rolled_back(factory):
             try:
                 async with factory.begin() as db:
-                    await emit(db, "call.ended", {"synthetic": True})
+                    await emit(db, DEFAULT_ORG_ID, "call.ended", {"synthetic": True})
                     raise RuntimeError("abort the domain change")
             except RuntimeError:
                 pass
@@ -225,7 +225,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(post("evt-" + uuid4().hex, stamp=int(time.time()) - 3600).status_code, 401)
         self.assertEqual(self.client.post("/api/webhooks/inbound/" + str(uuid4()), content=body, headers={
             "X-CallPilot-Timestamp": "1", "X-CallPilot-Event-Id": "evt-unknown-1", "X-CallPilot-Signature": "v1=x"}).status_code, 404)
-        self.body(self.client.post("/api/dashboard/login", json={"key": "flow-dashboard"}))
+        sign_in(self.client)
         rotated = self.body(self.client.post(f"/api/integrations/{created['id']}/rotate-secrets"))
         self.assertNotEqual(rotated["inbound_secret"], created["inbound_secret"])
         self.assertEqual(post("evt-" + uuid4().hex).status_code, 401)  # the old secret stops working

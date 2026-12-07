@@ -1,5 +1,7 @@
 export type PendingRecording = {
   callId: string;
+  userId: string;
+  organizationId: string;
   token: string;
   endpoint: string;
   blob: Blob;

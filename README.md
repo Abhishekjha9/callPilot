@@ -30,7 +30,7 @@ mkdir -p .callpilot
 
 The example uses PostgreSQL trust authentication for a single-user, loopback-only workstation. Use password authentication and a restricted database role on shared machines. Set `DATABASE_URL=postgresql+asyncpg://YOUR_MAC_USERNAME@127.0.0.1:55432/callpilot` in `.env`, using the macOS username shown by `id -un`, or use your own PostgreSQL DSN.
 
-Run `openssl rand -hex 32` twice and set distinct values for `DASHBOARD_KEY` and `CALLPILOT_SERVICE_KEY`. The first signs in to the dashboard. The second authenticates the agent to the backend and belongs in server environment files only. The backend and agent load this root file. Process environment values take precedence, followed by any service-specific `.env`.
+Generate `CALLPILOT_SERVICE_KEY` with `openssl rand -hex 32`. It authenticates the voice agent to the backend. The backend and agent load the root environment file. Process values take precedence, followed by service-specific values.
 
 For local LiveKit, set these [documented development settings](https://docs.livekit.io/transport/self-hosting/local/) in `.env`.
 
@@ -68,7 +68,7 @@ bash scripts/run.sh frontend
 
 On first setup, run `bash scripts/models.sh` after Ollama starts and before starting the agent. Allow around 2.3 GB for local models. Pass `OLLAMA_MODEL`, `WHISPER_MODEL`, or `PIPER_VOICE` to the model download script if you change them. The Ollama launcher binds to loopback and disables cloud inference.
 
-Open [Voice workspace](http://localhost:3000) to make a call. Choose **Start call**, then select **Allow recording** or **Continue without recording**. The choice is saved with the call. **Stop recording** ends capture immediately and starts saving the captured portion while the conversation continues. **End call** saves any recording still in progress. If a finalized upload fails, **Retry pending recording upload** can recover the private copy from the same browser profile. Open [Dashboard](http://localhost:3000/dashboard) and sign in with the value of `DASHBOARD_KEY`. For Cloud use, a LiveKit project URL and credentials can replace the local development values. Cloud verification is separate.
+Open [Voice workspace](http://localhost:3000) to make a call. Choose **Start call**, then select **Allow recording** or **Continue without recording**. The choice is saved with the call. **Stop recording** ends capture immediately and starts saving the captured portion while the conversation continues. **End call** saves any recording still in progress. If a finalized upload fails, **Retry pending recording upload** can recover the private copy from the same browser profile. Open [Dashboard](http://localhost:3000/dashboard) and sign up or sign in with your account. For Cloud use, a LiveKit project URL and credentials can replace the local development values. Cloud verification is separate.
 
 ## Phase 3 workspace
 
@@ -94,7 +94,9 @@ The voice menu lists installed English Piper model and configuration pairs. To i
 ## API routes
 
 - `GET /health`, `GET /api/config`, `POST /api/livekit/token`
-- `POST /api/dashboard/login`, `POST /api/dashboard/logout`, `GET /api/dashboard/settings`
+- `POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/organization`
+- `POST /api/auth/password/forgot`, `POST /api/auth/password/reset`, `GET /api/organization/members`, `GET /api/organization/usage`
+- `GET /api/dashboard/settings`
 - `GET /api/dashboard/overview`, `GET /api/dashboard/activity`, `GET /api/calls`
 - `GET /api/calls/{id}`, `GET /api/calls/{id}/transcript`, `GET /api/calls/{id}/summary`, `POST /api/calls/{id}/summary/retry`
 - `GET /api/calls/{id}/recording`, `GET /api/calls/{id}/recording/download`, `DELETE /api/calls/{id}/recording`
@@ -102,7 +104,7 @@ The voice menu lists installed English Piper model and configuration pairs. To i
 - `GET /api/agents`, `POST /api/agents`, `GET /api/agents/voices`, `GET /api/agents/{id}`, `PUT /api/agents/{id}`, `POST /api/agents/{id}/duplicate`, and `POST /api/agents/{id}/archive`.
 - `GET /api/knowledge`, `POST /api/knowledge`, `GET /api/knowledge/{id}`, `PUT /api/knowledge/{id}`, `PUT /api/knowledge/{id}/agents`, and `DELETE /api/knowledge/{id}`.
 - `GET /api/leads`, `GET /api/leads/{id}`, `PUT /api/leads/{id}`, and `GET /api/leads/{id}/calls`.
-- `POST /api/internal/calls/{room}/events`, `GET /api/internal/calls/{room}/configuration`, and `POST /api/internal/calls/{room}/knowledge` require the service key. The dashboard session protects management endpoints and browser calls to non-default agents.
+- `POST /api/internal/calls/{room}/events`, `GET /api/internal/calls/{room}/configuration`, and `POST /api/internal/calls/{room}/knowledge` require the service key. An organization session protects management endpoints and browser calls.
 
 ## Phase 4 operations
 
@@ -209,6 +211,15 @@ Use only a dedicated database for integration tests. For a browser regression, m
 - If LiveKit reconciliation closes a call after an agent crash, the recorded end time is an estimate based on the last observed membership. Final transcript events still queued inside a crashed process can be lost.
 - Scanned PDFs require OCR before upload. Lexical retrieval depends on matching terms, and a local model can still misinterpret retrieved passages. The app exposes only installed English voices. Configuration changes apply to new calls.
 - Whisper is English-only and produces text at utterance boundaries. Local cold starts can add latency. Summary input is bounded for long calls, and output quality depends on the local model.
-- The loopback development boundary uses a shared dashboard key, cookie sessions, and origin checks. Public deployment requires user authentication, per-user authorization, TLS, rate limiting, and reviewed retention and privacy controls for recordings and transcripts.
+- Local authentication uses per-user sessions, organization memberships, origin checks, and rate limits. Keep the services bound to loopback during local development.
 
 Phase 1 voice implementation references include the [LiveKit Ollama integration](https://docs.livekit.io/agents/models/llm/ollama/), [dispatch](https://docs.livekit.io/agents/server/agent-dispatch/), [text streams](https://docs.livekit.io/agents/multimodality/text/), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), and [Piper](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/API_PYTHON.md).
+
+
+## Local accounts and migrated data
+
+New accounts can create an organization from [Sign up](http://localhost:3000/signup). Use synthetic addresses such as `owner@example.test`. The organization menu switches the active organization. Owners and admins manage invitations and member roles on the Organization page.
+
+Before upgrading an existing database, stop CallPilot processes that write to it, make a private PostgreSQL dump, and confirm that `pg_restore -l` can read it. Run `.venv/bin/alembic -c backend/alembic.ini upgrade head` with the intended database configured. Phase 5A assigns existing data to the default organization and preserves existing recording files. Give the first local user access with `.venv/bin/python -m backend.app.bootstrap_owner --email owner@example.test`. The command prompts for a password and can only create the first owner. After that, owners can invite additional members.
+
+Invitation and reset messages stay in the local outbox. Use `.venv/bin/python -m backend.app.mailer list` and `.venv/bin/python -m backend.app.mailer show MESSAGE_ID` to read them. The Organization page shows the active tenant’s monthly call, duration, recording, summary, and tool usage recorded after this migration.

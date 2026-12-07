@@ -101,6 +101,11 @@ def environment_problems(url: str | None = None) -> list[str]:
             problems.append("RECORDING_DIR for a test database overlaps the production recording directory.")
         if owner and not owner.endswith("_test"):
             problems.append("RECORDING_DIR is claimed by a non-test database.")
+        mail = os.getenv("CALLPILOT_MAIL_DIR")
+        if not mail:
+            problems.append("A test database needs an explicit CALLPILOT_MAIL_DIR (the default is the production outbox).")
+        elif _overlaps(Path(mail), DATA / "mail"):
+            problems.append("CALLPILOT_MAIL_DIR for a test database overlaps the production mail outbox.")
         secret_file = os.getenv("CALLPILOT_SECRET_FILE")
         if not secret_file:
             problems.append("A test database needs an explicit CALLPILOT_SECRET_FILE.")

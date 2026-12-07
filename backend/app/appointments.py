@@ -14,10 +14,19 @@ from .models import (Agent, Appointment, AppointmentEvent, AvailabilityException
                      PendingAction, SchedulingSettings, ToolExecution)
 from . import scheduling
 from .integrations import emit
-from .security import check_origin, dashboard_required
+from .auth import admin_required, dashboard_required, tenant
+from .security import check_origin
 from .tools import appointment_payload, free_slots, load_settings, lock_schedule, slot_view, ToolError
 
 router = APIRouter(prefix="/api", dependencies=[Depends(dashboard_required)])
+
+
+async def own_agent(db, request, agent_id, lock=False):
+    query = select(Agent).where(Agent.id == agent_id, Agent.organization_id == tenant(request))
+    agent = await db.scalar(query.with_for_update() if lock else query)
+    if not agent:
+        raise HTTPException(404, "Agent not found.")
+    return agent
 
 
 class Rule(BaseModel):
@@ -85,8 +94,7 @@ class SchedulingResult(SchedulingInput):
 @router.get("/agents/{agent_id}/scheduling")
 async def get_scheduling(request: Request, agent_id: UUID) -> SchedulingResult:
     async with sessions(request)() as db:
-        if not await db.get(Agent, agent_id):
-            raise HTTPException(404, "Agent not found.")
+        await own_agent(db, request, agent_id)
         row = await db.get(SchedulingSettings, agent_id)
         rules = await db.scalars(select(AvailabilityRule).where(AvailabilityRule.agent_id == agent_id)
                                  .order_by(AvailabilityRule.weekday, AvailabilityRule.start_time))
@@ -102,13 +110,11 @@ async def get_scheduling(request: Request, agent_id: UUID) -> SchedulingResult:
                         for e in exceptions])
 
 
-@router.put("/agents/{agent_id}/scheduling")
+@router.put("/agents/{agent_id}/scheduling", dependencies=[Depends(admin_required)])
 async def put_scheduling(request: Request, agent_id: UUID, payload: SchedulingInput) -> SchedulingResult:
     check_origin(request)
     async with sessions(request).begin() as db:
-        agent = await db.get(Agent, agent_id, with_for_update=True)
-        if not agent:
-            raise HTTPException(404, "Agent not found.")
+        agent = await own_agent(db, request, agent_id, lock=True)
         if agent.archived_at:
             raise HTTPException(409, "Archived agents are read-only.")
         row = await db.get(SchedulingSettings, agent_id)
@@ -128,6 +134,7 @@ async def put_scheduling(request: Request, agent_id: UUID, payload: SchedulingIn
 @router.get("/agents/{agent_id}/availability")
 async def availability(request: Request, agent_id: UUID, day: date = Query(alias="date")):
     async with sessions(request)() as db:
+        await own_agent(db, request, agent_id)
         try:
             _, settings, rules, exceptions = await load_settings(db, agent_id)
         except ToolError as error:
@@ -200,7 +207,7 @@ async def list_appointments(request: Request, scope: Literal["upcoming", "past",
                             status: Literal["confirmed", "cancelled", "rescheduled"] | None = None,
                             agent_id: UUID | None = None, page: int = Query(1, ge=1, le=100000),
                             page_size: int = Query(20, ge=1, le=100)) -> AppointmentPage:
-    filters = []
+    filters = [Appointment.organization_id == tenant(request)]
     if scope == "upcoming":
         filters.append(Appointment.ends_at >= now())
     elif scope == "past":
@@ -219,9 +226,9 @@ async def list_appointments(request: Request, scope: Literal["upcoming", "past",
                                page_size=page_size)
 
 
-async def detail_of(db, appointment_id):
+async def detail_of(db, appointment_id, organization_id):
     row = (await db.execute(select(Appointment, Agent.name).join(Agent, Agent.id == Appointment.agent_id)
-                            .where(Appointment.id == appointment_id))).first()
+                            .where(Appointment.id == appointment_id, Appointment.organization_id == organization_id))).first()
     if row is None:
         raise HTTPException(404, "Appointment not found.")
     events = await db.scalars(select(AppointmentEvent).where(AppointmentEvent.appointment_id == appointment_id)
@@ -233,7 +240,7 @@ async def detail_of(db, appointment_id):
 @router.get("/appointments/{appointment_id}")
 async def appointment_detail(request: Request, appointment_id: UUID) -> AppointmentDetail:
     async with sessions(request)() as db:
-        return await detail_of(db, appointment_id)
+        return await detail_of(db, appointment_id, tenant(request))
 
 
 class CancelInput(BaseModel):
@@ -245,7 +252,8 @@ class CancelInput(BaseModel):
 async def cancel(request: Request, appointment_id: UUID, payload: CancelInput) -> AppointmentDetail:
     check_origin(request)
     async with sessions(request).begin() as db:
-        appointment = await db.get(Appointment, appointment_id, with_for_update=True)
+        appointment = await db.scalar(select(Appointment).where(
+            Appointment.id == appointment_id, Appointment.organization_id == tenant(request)).with_for_update())
         if appointment is None:
             raise HTTPException(404, "Appointment not found.")
         if appointment.status != "confirmed":
@@ -255,9 +263,9 @@ async def cancel(request: Request, appointment_id: UUID, payload: CancelInput) -
         appointment.updated_at = now()
         db.add(AppointmentEvent(appointment_id=appointment.id, kind="cancelled", actor="dashboard",
                                 detail={"reason": payload.reason} if payload.reason else {}))
-        await emit(db, "appointment.cancelled", appointment_payload(appointment) | {"reason": payload.reason or None})
+        await emit(db, appointment.organization_id, "appointment.cancelled", appointment_payload(appointment) | {"reason": payload.reason or None})
         await db.flush()
-        return await detail_of(db, appointment_id)
+        return await detail_of(db, appointment_id, tenant(request))
 
 
 class RescheduleInput(BaseModel):
@@ -275,10 +283,12 @@ async def reschedule(request: Request, appointment_id: UUID, payload: Reschedule
     check_origin(request)
     key = f"reschedule:{idempotency_key or uuid4().hex}"
     async with sessions(request).begin() as db:
-        existing = await db.scalar(select(Appointment).where(Appointment.idempotency_key == key))
+        existing = await db.scalar(select(Appointment).where(Appointment.idempotency_key == key,
+                                                             Appointment.organization_id == tenant(request)))
         if existing is not None:
-            return await detail_of(db, existing.id)
-        original = await db.get(Appointment, appointment_id, with_for_update=True)
+            return await detail_of(db, existing.id, tenant(request))
+        original = await db.scalar(select(Appointment).where(
+            Appointment.id == appointment_id, Appointment.organization_id == tenant(request)).with_for_update())
         if original is None:
             raise HTTPException(404, "Appointment not found.")
         if original.status != "confirmed":
@@ -299,7 +309,7 @@ async def reschedule(request: Request, appointment_id: UUID, payload: Reschedule
         original.status, original.updated_at = "rescheduled", now()
         await db.flush()
         replacement = Appointment(
-            agent_id=original.agent_id, call_id=original.call_id, lead_id=original.lead_id,
+            organization_id=original.organization_id, agent_id=original.agent_id, call_id=original.call_id, lead_id=original.lead_id,
             rescheduled_from_id=original.id, starts_at=match[0], ends_at=match[1], timezone=settings.timezone,
             source="dashboard", caller_name=original.caller_name, caller_phone=original.caller_phone,
             caller_email=original.caller_email, notes=original.notes, idempotency_key=key)
@@ -313,10 +323,10 @@ async def reschedule(request: Request, appointment_id: UUID, payload: Reschedule
                                 detail={"replacement_id": str(replacement.id)}))
         db.add(AppointmentEvent(appointment_id=replacement.id, kind="booked", actor="dashboard",
                                 detail={"rescheduled_from_id": str(original.id)}))
-        await emit(db, "appointment.rescheduled", appointment_payload(replacement) | {
+        await emit(db, original.organization_id, "appointment.rescheduled", appointment_payload(replacement) | {
             "rescheduled_from_id": str(original.id)})
         await db.flush()
-        return await detail_of(db, replacement.id)
+        return await detail_of(db, replacement.id, tenant(request))
 
 
 class ToolRow(BaseModel):
@@ -351,7 +361,7 @@ class CallTools(BaseModel):
 @router.get("/calls/{call_id}/tools")
 async def call_tools(request: Request, call_id: UUID) -> CallTools:
     async with sessions(request)() as db:
-        if not await db.get(Call, call_id):
+        if not await db.scalar(select(Call.id).where(Call.id == call_id, Call.organization_id == tenant(request))):
             raise HTTPException(404, "Call not found.")
         executions = await db.scalars(select(ToolExecution).where(ToolExecution.call_id == call_id)
                                       .order_by(ToolExecution.created_at))

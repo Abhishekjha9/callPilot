@@ -1,17 +1,144 @@
 from datetime import date, datetime, time
 from uuid import UUID, uuid4
 
+from sqlalchemy import func, text as text_sql
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, Computed, Date, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text, Time, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from .database import now
 
+
+def text_lower(column):
+    return func.lower(text_sql(column))
+
 ALEX_ID = UUID("095ff21f-c5e2-4569-89a9-78bd8ba297b3")
+# Every row that existed before multi-tenancy was moved into this organization by migration 5a.
+DEFAULT_ORG_ID = UUID("5a000000-0000-4000-8000-000000000001")
+ROLES = ("member", "admin", "owner")
 
 
 class Base(DeclarativeBase):
     type_annotation_map = {datetime: DateTime(timezone=True)}
+
+
+def tenant():
+    """The owning organization. Always set by the server from the authenticated session or the parent row."""
+    return mapped_column(ForeignKey("organizations.id"), index=True)
+
+
+class Organization(Base):
+    __tablename__ = "organizations"
+    __table_args__ = (CheckConstraint("max_concurrent_calls IS NULL OR max_concurrent_calls BETWEEN 1 AND 1000",
+                                      name="ck_organizations_limits"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(120))
+    # Billing foundations (no payment provider yet): plan name, optional per-tenant call limit, billing contact.
+    plan: Mapped[str] = mapped_column(String(30), default="local", server_default="local")
+    max_concurrent_calls: Mapped[int | None]
+    billing_email: Mapped[str | None] = mapped_column(String(254))
+    billing_customer_ref: Mapped[str | None] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    updated_at: Mapped[datetime] = mapped_column(default=now, onupdate=now)
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (Index("ux_users_email", text_lower("email"), unique=True),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    email: Mapped[str] = mapped_column(String(254))
+    name: Mapped[str] = mapped_column(String(120), default="")
+    password_hash: Mapped[str] = mapped_column(Text)
+    failed_logins: Mapped[int] = mapped_column(default=0, server_default="0")
+    locked_until: Mapped[datetime | None]
+    disabled_at: Mapped[datetime | None]
+    last_organization_id: Mapped[UUID | None] = mapped_column(ForeignKey("organizations.id", ondelete="SET NULL"))
+    password_changed_at: Mapped[datetime] = mapped_column(default=now)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class Membership(Base):
+    __tablename__ = "memberships"
+    __table_args__ = (CheckConstraint("role IN ('member','admin','owner')", name="ck_memberships_role"),)
+    organization_id: Mapped[UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True)
+    role: Mapped[str] = mapped_column(String(10))
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class UserSession(Base):
+    """A signed-in browser. The cookie holds a random token; only its SHA-256 digest is stored."""
+    __tablename__ = "user_sessions"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    organization_id: Mapped[UUID | None] = mapped_column(ForeignKey("organizations.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    last_seen_at: Mapped[datetime] = mapped_column(default=now)
+    expires_at: Mapped[datetime]
+    revoked_at: Mapped[datetime | None]
+    user_agent: Mapped[str] = mapped_column(String(200), default="")
+
+
+class Invitation(Base):
+    __tablename__ = "invitations"
+    __table_args__ = (
+        CheckConstraint("role IN ('member','admin','owner')", name="ck_invitations_role"),
+        Index("ux_invitations_pending", "organization_id", text_lower("email"), unique=True,
+              postgresql_where=text_sql("accepted_at IS NULL AND revoked_at IS NULL")),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    email: Mapped[str] = mapped_column(String(254))
+    role: Mapped[str] = mapped_column(String(10))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    invited_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    expires_at: Mapped[datetime]
+    accepted_at: Mapped[datetime | None]
+    revoked_at: Mapped[datetime | None]
+
+
+class PasswordReset(Base):
+    __tablename__ = "password_resets"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    expires_at: Mapped[datetime]
+    used_at: Mapped[datetime | None]
+
+
+USAGE_KINDS = ("call_seconds", "recording_bytes", "summary", "tool_call")
+
+
+class UsageEvent(Base):
+    """Append-only metering record. idempotency_key makes every source event count exactly once."""
+    __tablename__ = "usage_events"
+    __table_args__ = (
+        CheckConstraint("kind IN ('call_seconds','recording_bytes','summary','tool_call') AND quantity >= 0",
+                        name="ck_usage_events_kind"),
+        Index("ix_usage_events_org_kind_time", "organization_id", "kind", "occurred_at"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(ForeignKey("organizations.id"))
+    kind: Mapped[str] = mapped_column(String(20))
+    quantity: Mapped[int] = mapped_column(BigInteger)
+    call_id: Mapped[UUID | None] = mapped_column(ForeignKey("calls.id", ondelete="SET NULL"))
+    idempotency_key: Mapped[str] = mapped_column(String(160), unique=True)
+    occurred_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+    __table_args__ = (Index("ix_audit_events_org_time", "organization_id", "created_at"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    actor_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    action: Mapped[str] = mapped_column(String(60))
+    target: Mapped[str] = mapped_column(String(200), default="")
+    detail: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(default=now)
 
 
 class Agent(Base):
@@ -19,6 +146,7 @@ class Agent(Base):
     __table_args__ = (CheckConstraint("max_duration_seconds BETWEEN 30 AND 7200 AND language = 'en'",
                                       name="ck_agents_voice_limits"),)
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     name: Mapped[str] = mapped_column(String(80))
     description: Mapped[str] = mapped_column(Text)
     organization: Mapped[str] = mapped_column(String(120), server_default="")
@@ -45,6 +173,7 @@ class Call(Base):
         Index("ix_calls_status_created", "status", "created_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     agent_id: Mapped[UUID] = mapped_column(ForeignKey("agents.id"), index=True)
     agent_snapshot: Mapped[dict | None] = mapped_column(JSONB)
     livekit_room_name: Mapped[str] = mapped_column(String(100), unique=True)
@@ -87,6 +216,7 @@ class Recording(Base):
         CheckConstraint("consent_status = 'granted' AND size_bytes >= 0 AND duration_seconds >= 0"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     call_id: Mapped[UUID] = mapped_column(ForeignKey("calls.id", ondelete="CASCADE"), unique=True)
     storage_path: Mapped[str | None] = mapped_column(String(100), unique=True)
     mime_type: Mapped[str | None] = mapped_column(String(45))
@@ -120,6 +250,7 @@ class SummaryJob(Base):
         Index("ix_summary_jobs_status_ready", "status", "available_at"),
     )
     call_id: Mapped[UUID] = mapped_column(ForeignKey("calls.id", ondelete="CASCADE"), primary_key=True)
+    organization_id: Mapped[UUID] = tenant()
     status: Mapped[str] = mapped_column(String(10), default="queued")
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     available_at: Mapped[datetime] = mapped_column(default=now)
@@ -132,6 +263,7 @@ class KnowledgeSource(Base):
     __tablename__ = "knowledge_sources"
     __table_args__ = (CheckConstraint("kind IN ('txt','md','pdf','faq')"),)
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     name: Mapped[str] = mapped_column(String(150))
     filename: Mapped[str] = mapped_column(String(180))
     kind: Mapped[str] = mapped_column(String(8))
@@ -159,6 +291,7 @@ class KnowledgeChunk(Base):
 
 class AgentKnowledge(Base):
     __tablename__ = "agent_knowledge"
+    organization_id: Mapped[UUID] = tenant()
     agent_id: Mapped[UUID] = mapped_column(ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
     source_id: Mapped[UUID] = mapped_column(ForeignKey("knowledge_sources.id", ondelete="CASCADE"), primary_key=True,
                                           index=True)
@@ -172,6 +305,7 @@ class Lead(Base):
     __table_args__ = (CheckConstraint("status IN ('new','qualified','interested','follow_up','converted','not_interested')"),
                       Index("ix_leads_status_created", "status", "created_at"))
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     agent_id: Mapped[UUID] = mapped_column(ForeignKey("agents.id"), index=True)
     name: Mapped[str | None] = mapped_column(String(120))
     email: Mapped[str | None] = mapped_column(String(254))
@@ -192,6 +326,7 @@ class Lead(Base):
 
 class LeadCall(Base):
     __tablename__ = "lead_calls"
+    organization_id: Mapped[UUID] = tenant()
     call_id: Mapped[UUID] = mapped_column(ForeignKey("calls.id", ondelete="CASCADE"), primary_key=True)
     lead_id: Mapped[UUID] = mapped_column(ForeignKey("leads.id", ondelete="CASCADE"), index=True)
 
@@ -262,8 +397,10 @@ class Appointment(Base):
         CheckConstraint("ends_at > starts_at AND status IN ('confirmed','cancelled','rescheduled') "
                         "AND source IN ('voice','dashboard')", name="ck_appointments_valid"),
         Index("ix_appointments_agent_start", "agent_id", "starts_at"),
+        UniqueConstraint("organization_id", "idempotency_key", name="uq_appointments_org_idempotency"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     agent_id: Mapped[UUID] = mapped_column(ForeignKey("agents.id"))
     call_id: Mapped[UUID | None] = mapped_column(ForeignKey("calls.id", ondelete="SET NULL"), index=True)
     lead_id: Mapped[UUID | None] = mapped_column(ForeignKey("leads.id", ondelete="SET NULL"), index=True)
@@ -277,7 +414,7 @@ class Appointment(Base):
     caller_phone: Mapped[str | None] = mapped_column(String(60))
     caller_email: Mapped[str | None] = mapped_column(String(254))
     notes: Mapped[str] = mapped_column(Text, default="")
-    idempotency_key: Mapped[str] = mapped_column(String(120), unique=True)
+    idempotency_key: Mapped[str] = mapped_column(String(120))  # unique per organization (uq_appointments_org_idempotency)
     cancelled_at: Mapped[datetime | None]
     cancel_reason: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(default=now)
@@ -310,6 +447,7 @@ class PendingAction(Base):
         Index("ix_pending_actions_hold", "agent_id", "status", "expires_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     call_id: Mapped[UUID] = mapped_column(ForeignKey("calls.id", ondelete="CASCADE"))
     agent_id: Mapped[UUID] = mapped_column(ForeignKey("agents.id"))
     action: Mapped[str] = mapped_column(String(30), default="book_appointment")
@@ -336,6 +474,7 @@ class ToolExecution(Base):
         Index("ix_tool_executions_call_created", "call_id", "created_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     call_id: Mapped[UUID] = mapped_column(ForeignKey("calls.id", ondelete="CASCADE"))
     agent_id: Mapped[UUID] = mapped_column(ForeignKey("agents.id"))
     tool: Mapped[str] = mapped_column(String(40))
@@ -354,6 +493,7 @@ class Integration(Base):
     __tablename__ = "integrations"
     __table_args__ = (CheckConstraint("kind IN ('webhook','n8n')", name="ck_integrations_kind"),)
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     name: Mapped[str] = mapped_column(String(80))
     kind: Mapped[str] = mapped_column(String(10), default="webhook")
     url: Mapped[str] = mapped_column(String(500))
@@ -369,6 +509,7 @@ class IntegrationEvent(Base):
     """Transactional outbox: written in the same transaction as the change it describes."""
     __tablename__ = "integration_events"
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     kind: Mapped[str] = mapped_column(String(60))
     payload: Mapped[dict] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(default=now, index=True)
@@ -383,6 +524,7 @@ class Delivery(Base):
         Index("ix_deliveries_due", "status", "next_attempt_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
     event_id: Mapped[UUID] = mapped_column(ForeignKey("integration_events.id", ondelete="CASCADE"))
     integration_id: Mapped[UUID] = mapped_column(ForeignKey("integrations.id", ondelete="CASCADE"), index=True)
     status: Mapped[str] = mapped_column(String(12), default="pending")
@@ -432,3 +574,42 @@ class StorageClaim(Base):
     token: Mapped[str] = mapped_column(String(64))
     database_identity: Mapped[str] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+# --- Tenant integrity -----------------------------------------------------------------------------------------
+# Composite foreign keys (organization_id, parent_id) -> parent (organization_id, id): PostgreSQL rejects any row that
+# points at another organization's agent, call, lead, knowledge source or integration. Mirrors migration 5a.
+TENANT_PARENTS = ("agents", "calls", "leads", "knowledge_sources", "integrations", "integration_events")
+TENANT_LINKS = (
+    ("calls", "agent_id", "agents", None),
+    ("recordings", "call_id", "calls", "CASCADE"),
+    ("usage_events", "call_id", "calls", "SET NULL (call_id)"),
+    ("summary_jobs", "call_id", "calls", "CASCADE"),
+    ("agent_knowledge", "agent_id", "agents", "CASCADE"),
+    ("agent_knowledge", "source_id", "knowledge_sources", "CASCADE"),
+    ("leads", "agent_id", "agents", None),
+    ("lead_calls", "lead_id", "leads", "CASCADE"),
+    ("lead_calls", "call_id", "calls", "CASCADE"),
+    ("appointments", "agent_id", "agents", None),
+    ("appointments", "call_id", "calls", "SET NULL (call_id)"),
+    ("appointments", "lead_id", "leads", "SET NULL (lead_id)"),
+    ("pending_actions", "call_id", "calls", "CASCADE"),
+    ("pending_actions", "agent_id", "agents", None),
+    ("tool_executions", "call_id", "calls", "CASCADE"),
+    ("deliveries", "integration_id", "integrations", "CASCADE"),
+    ("deliveries", "event_id", "integration_events", "CASCADE"),
+)
+
+
+def _tenant_constraints():
+    from sqlalchemy import ForeignKeyConstraint
+    tables = Base.metadata.tables
+    for name in TENANT_PARENTS:
+        tables[name].append_constraint(UniqueConstraint("organization_id", "id", name=f"uq_{name}_org_id"))
+    for table, column, parent, on_delete in TENANT_LINKS:
+        tables[table].append_constraint(ForeignKeyConstraint(
+            ["organization_id", column], [f"{parent}.organization_id", f"{parent}.id"],
+            name=f"fk_{table}_{column}_same_org", ondelete=on_delete))
+
+
+_tenant_constraints()

@@ -74,7 +74,9 @@ def init_env(directory: Path) -> Path:
         "RECORDING_DIR": str(directory / "recordings"),
         "CALLPILOT_SECRET_FILE": str(directory / "integration-secrets.json"),
         "CALLPILOT_SECRETS_KEY_FILE": str(directory / "secrets.key"),
-        "DASHBOARD_KEY": secrets.token_urlsafe(24),
+        "CALLPILOT_MAIL_DIR": str(directory / "mail"),
+        "CALLPILOT_TEST_EMAIL": f"runner-{secrets.token_hex(6)}@example.test",
+        "CALLPILOT_TEST_PASSWORD": secrets.token_urlsafe(24),
         "CALLPILOT_SERVICE_KEY": secrets.token_urlsafe(32),
         "CALLPILOT_MAX_CONCURRENT_CALLS": "1",
         "HF_HOME": str(ROOT / "voice-agent" / "models" / "huggingface"),
@@ -84,6 +86,16 @@ def init_env(directory: Path) -> Path:
     with os.fdopen(descriptor, "w") as handle:
         handle.writelines(f'export {key}="{value}"\n' for key, value in values.items())
     return path
+
+
+def sign_in_synthetic(client):
+    credentials = {"email": os.environ["CALLPILOT_TEST_EMAIL"], "password": os.environ["CALLPILOT_TEST_PASSWORD"]}
+    response = client.post("/api/auth/login", json=credentials)
+    if response.status_code == 401:
+        response = client.post("/api/auth/signup", json={
+            **credentials, "name": "Synthetic runner", "organization_name": "Synthetic E2E workspace",
+        })
+    response.raise_for_status()
 
 
 def _overlaps_repo_data(directory: Path) -> bool:

@@ -25,7 +25,7 @@ from dotenv import load_dotenv
 from livekit import rtc
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from e2e_guard import require_isolated  # noqa: E402
+from e2e_guard import require_isolated, sign_in_synthetic  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -175,7 +175,7 @@ SCRIPTS = {
 async def run(args):
     require_isolated(API, os.getenv("LIVEKIT_URL", "ws://127.0.0.1:7880"))
     client = httpx.Client(base_url=API, timeout=15)
-    client.post("/api/dashboard/login", json={"key": os.environ["DASHBOARD_KEY"]}).raise_for_status()
+    sign_in_synthetic(client)
     voice, stt = await asyncio.to_thread(piper_voice, args.caller_voice), await asyncio.to_thread(whisper_model)
     results = {}
     for name in args.script:

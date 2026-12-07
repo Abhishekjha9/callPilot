@@ -6,6 +6,7 @@ import {
 } from "@livekit/components-react";
 import { ConnectionState, Room, RoomEvent, type TextStreamHandler } from "livekit-client";
 import Link from "next/link";
+import type { Session } from "./account";
 import { prepareRecording } from "../lib/recording";
 import { useResource } from "../lib/dashboard";
 import { pendingRecordings, pruneRecording, sendRecording, stageRecording, type PendingRecording } from "../lib/recording-outbox";
@@ -16,10 +17,10 @@ const callClock = () => performance.now();
 const waveform = [12, 20, 16, 30, 48, 62, 38, 72, 94, 62, 82, 112, 80, 58, 90, 72, 44, 62, 42, 26, 38, 22, 12];
 type Phase = "Idle" | "Connecting" | "Connected" | "Listening" | "Thinking" | "Speaking" | "Disconnected" | "Error";
 
-async function getSession(signal: AbortSignal, consent: boolean, agentId?: string, test = false) {
+async function getSession(signal: AbortSignal, consent: boolean, organizationId: string, agentId?: string, test = false) {
   const response = await fetch(apiUrl + "/api/livekit/token", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-CallPilot-Organization": organizationId },
     body: JSON.stringify({ recording_consent: consent, agent_id: agentId, test }),
     credentials: "include",
     signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
@@ -50,8 +51,16 @@ type AgentChoice = { id: string; name: string; organization: string; active: boo
 type StudioProps = { target?: AgentChoice; embedded?: boolean };
 
 export function CallStudio({ target, embedded = false }: StudioProps) {
+  const session = useResource<Session>("/auth/me");
   const [requested, setRequested] = useState(0);
-  return <RoomSession key={requested} target={target} embedded={embedded}
+  const current = session.data;
+  if (!current?.organization) return <section className="dash-card login">
+    {session.status === 401 ? <Link className="primary" href="/login">Sign in to make a call</Link>
+      : current ? <Link className="primary" href="/dashboard">Choose an organization</Link>
+      : <p role="status">{session.error ?? "Loading the voice workspace…"}</p>}
+  </section>;
+  return <RoomSession key={current.user.id + ":" + current.organization.id + ":" + requested}
+    userId={current.user.id} organizationId={current.organization.id} target={target} embedded={embedded}
     onNewSession={() => setRequested(requested + 1)} />;
 }
 
@@ -76,17 +85,19 @@ function Settings() {
   </aside>;
 }
 
-function RoomSession({ onNewSession, ...options }: StudioProps & { onNewSession: () => void }) {
+type RoomOptions = StudioProps & { userId: string; organizationId: string; onNewSession: () => void };
+
+function RoomSession(options: RoomOptions) {
   const [room] = useState(() => new Room());
-  return <RoomContext.Provider value={room}><Studio room={room} onNewSession={onNewSession} {...options} /></RoomContext.Provider>;
+  return <RoomContext.Provider value={room}><Studio room={room} {...options} /></RoomContext.Provider>;
 }
 
-function Studio({ room, onNewSession, target, embedded }: StudioProps & { room: Room; onNewSession: () => void }) {
+function Studio({ room, onNewSession, target, embedded, userId, organizationId }: RoomOptions & { room: Room }) {
   const catalog = useResource<AgentChoice[]>("/agents");
   const [selection, setSelection] = useState("");
   const [callPersona, setCallPersona] = useState<{ name: string; organization: string }>();
   const selectable = (catalog.data ?? []).filter(agent => agent.active && !agent.archived_at);
-  const chosen = target ?? selectable.find(agent => agent.id === selection) ?? selectable.find(agent => agent.is_default);
+  const chosen = target ?? selectable.find(agent => agent.id === selection) ?? selectable.find(agent => agent.is_default) ?? selectable[0];
   const persona = callPersona ?? chosen ?? { name: "Alex", organization: "Vertexx Studio" };
   const Shell = embedded ? "div" : "main";
   const [settings, setSettings] = useState(false);
@@ -166,11 +177,11 @@ function Studio({ room, onNewSession, target, embedded }: StudioProps & { room: 
   useEffect(() => {
     let mounted = true;
     void pendingRecordings().then(async items => {
-      const remaining = (await Promise.all(items.map(async item => await pruneRecording(item) ? null : item))).filter(item => item !== null);
+      const remaining = (await Promise.all(items.map(async item => await pruneRecording(item) || item.userId !== userId || item.organizationId !== organizationId ? null : item))).filter(item => item !== null);
       if (mounted) setPending(remaining);
     }).catch(() => {});
     return () => { mounted = false; };
-  }, []);
+  }, [userId, organizationId]);
 
   useEffect(() => {
     transcriptEnd.current?.scrollIntoView({ block: "nearest" });
@@ -230,7 +241,7 @@ function Studio({ room, onNewSession, target, embedded }: StudioProps & { room: 
     let step: "token" | "room" | "mic" = "token";
     try {
       if (consent) capture.current = { recorder: prepareRecording(room, () => setCaptureStatus("Recording"), () => { void finishRecording(false); }) };
-      const session = await getSession(controller.signal, consent, chosen?.id, Boolean(target));
+      const session = await getSession(controller.signal, consent, organizationId, chosen?.id, Boolean(target));
       if (controller.signal.aborted) return;
       setCallPersona(session.persona);
       if (capture.current) {
@@ -297,7 +308,7 @@ function Studio({ room, onNewSession, target, embedded }: StudioProps & { room: 
       setCaptureStatus("Recording failed. No audio was saved.");
       return;
     }
-    const upload = { ...audio, callId: current.callId, token: current.token, endpoint, created: Date.now() };
+    const upload = { ...audio, callId: current.callId, token: current.token, endpoint, userId, organizationId, created: Date.now() };
     const staged = await stageRecording(upload).then(() => true).catch(() => false);
     if (await sendRecording(upload)) {
       setCaptureStatus("Recording saved.");
@@ -376,7 +387,9 @@ function Studio({ room, onNewSession, target, embedded }: StudioProps & { room: 
             <div className="duration" aria-label="Call duration">{duration}</div>
           </div>
           <div className="controls">
-            {phase === "Idle" && !showConsent && <button className="primary" onClick={() => setShowConsent(true)}>Start call</button>}
+            {phase === "Idle" && !showConsent && (chosen
+              ? <button className="primary" onClick={() => setShowConsent(true)}>Start call</button>
+              : <Link className="secondary" href="/dashboard/agents">View agents</Link>)}
             {active && captureStatus === "Recording" && <button className="secondary" onClick={() => void finishRecording(true, true)}>Stop recording</button>}
             {active && <>
               <button className="secondary" disabled={phase !== "Connected" || muting} onClick={toggleMicrophone}>

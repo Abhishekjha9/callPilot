@@ -28,11 +28,14 @@ async def close_call(db, call, status, reason, ended=None):
     call.duration_seconds = int((call.ended_at - call.started_at).total_seconds()) if call.started_at else 0
     call.status, call.disconnect_reason = status, reason
     from .integrations import emit  # deferred: integrations imports this module
-    await emit(db, "call.ended", {"call_id": str(call.id), "agent_id": str(call.agent_id), "status": status,
+    from .organizations import record_usage
+    await record_usage(db, call.organization_id, "call_seconds", call.duration_seconds, f"call:{call.id}:seconds",
+                       call_id=call.id, at=call.ended_at)
+    await emit(db, call.organization_id, "call.ended", {"call_id": str(call.id), "agent_id": str(call.agent_id), "status": status,
                                   "reason": reason, "duration_seconds": call.duration_seconds,
                                   "ended_at": call.ended_at.isoformat()})
     await db.execute(insert(SummaryJob).values(
-        call_id=call.id, available_at=now() + timedelta(seconds=8)
+        call_id=call.id, organization_id=call.organization_id, available_at=now() + timedelta(seconds=8)
     ).on_conflict_do_nothing())
 
 

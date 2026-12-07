@@ -33,7 +33,7 @@ import httpx
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from e2e_guard import ROOT, require_isolated  # noqa: E402
+from e2e_guard import ROOT, require_isolated, sign_in_synthetic  # noqa: E402
 
 CHROME = os.getenv("CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 PORT = 9223
@@ -114,7 +114,7 @@ def make_caller_wav(path: Path):
 
 def create_agent(api: str) -> str:
     client = httpx.Client(base_url=api, timeout=15)
-    client.post("/api/dashboard/login", json={"key": os.environ["DASHBOARD_KEY"]}).raise_for_status()
+    sign_in_synthetic(client)
     response = client.post("/api/agents", json={
         "name": "Synthetic Booking Desk", "organization": "Synthetic Dental",
         "system_prompt": "You help callers book dental checkups. Keep replies to one or two short sentences.",
@@ -142,11 +142,12 @@ async def open_page(session, browser):
 
 async def sign_in(page, origin):
     await page.goto(origin + "/dashboard")
-    await page.wait_for("!!document.querySelector('#dashboard-key')", label="login form")
-    await page.js("document.querySelector('#dashboard-key').focus()")
-    await page.send("Input.insertText", text=os.environ["DASHBOARD_KEY"])
-    await page.click_text("Sign in")
-    await page.wait_for("!document.querySelector('#dashboard-key')", label="signed in")
+    await page.wait_for("!!document.querySelector('#account-email')", label="login form")
+    for field in ("email", "password"):
+        await page.js(f"document.querySelector('#account-{field}').focus()")
+        await page.send("Input.insertText", text=os.environ[f"CALLPILOT_TEST_{field.upper()}"])
+    await page.click_text("Sign in to CallPilot")
+    await page.wait_for("!document.querySelector('#account-email')", label="signed in")
 
 
 async def check_missing(page, origin, call_id, report):
@@ -184,11 +185,12 @@ async def check_playback(page, origin, call_id, report):
 
 async def check_call(page, session, browser, origin, agent_id, mode, report):
     await page.goto(origin + "/")
-    await page.wait_for(f"!!document.querySelector('select[aria-label=Agent] option[value=\"{agent_id}\"]')", label="agent list")
+    await page.wait_for("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Start call')",
+                        label="active agent")
     await page.js(f"""(() => {{ const s = document.querySelector('select[aria-label=Agent]');
+        if (!s) return;
         Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, {json.dumps(agent_id)});
         s.dispatchEvent(new Event('change', {{ bubbles: true }})); }})()""")
-    await asyncio.sleep(0.5)
     await page.click_text("Start call")
     await page.wait_for("document.body.innerText.includes('Record this call?')", label="consent prompt")
     await page.click_text("Allow recording")

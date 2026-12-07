@@ -188,14 +188,14 @@ async def upsert_lead(db, call, fields):
     if lead and lead.manually_edited:
         return lead, False
     if lead is None:
-        lead = Lead(agent_id=call.agent_id, summary="", notes="")
+        lead = Lead(organization_id=call.organization_id, agent_id=call.agent_id, summary="", notes="")
         db.add(lead)
     for key, value in fields.items():
         setattr(lead, key, value)
     lead.updated_at = now()
     await db.flush()
     if not associated:
-        db.add(LeadCall(call_id=call.id, lead_id=lead.id))
+        db.add(LeadCall(organization_id=call.organization_id, call_id=call.id, lead_id=lead.id))
     return lead, True
 
 
@@ -248,7 +248,7 @@ async def propose_appointment(db, call, payload: ProposeInput, key):
     who = f" for {contact['name']}" if contact.get("name") else ""
     summary = f"a {settings.duration_minutes}-minute appointment on {when}{who}"
     action = PendingAction(
-        call_id=call.id, agent_id=call.agent_id, idempotency_key=key, summary=summary, starts_at=start, ends_at=match[1],
+        organization_id=call.organization_id, call_id=call.id, agent_id=call.agent_id, idempotency_key=key, summary=summary, starts_at=start, ends_at=match[1],
         expires_at=now() + timedelta(seconds=row.pending_ttl_seconds),
         payload={"timezone": settings.timezone, "local_date": payload.date.isoformat(),
                  "local_time": payload.time.strftime("%H:%M"), "notes": payload.notes, **contact},
@@ -322,7 +322,7 @@ async def confirm_appointment(db, call, payload: ConfirmInput, tools):
         lead, _ = await upsert_lead(db, call, {key: value for key, value in contact.items() if value})
         lead_id = lead.id
     appointment = Appointment(
-        agent_id=call.agent_id, call_id=call.id, lead_id=lead_id, starts_at=action.starts_at, ends_at=action.ends_at,
+        organization_id=call.organization_id, agent_id=call.agent_id, call_id=call.id, lead_id=lead_id, starts_at=action.starts_at, ends_at=action.ends_at,
         timezone=action.payload["timezone"], source="voice", caller_name=contact["name"], caller_phone=contact["phone"],
         caller_email=contact["email"], notes=action.payload.get("notes", ""), idempotency_key=f"action:{action.id}")
     try:
@@ -335,7 +335,7 @@ async def confirm_appointment(db, call, payload: ConfirmInput, tools):
     db.add(AppointmentEvent(appointment_id=appointment.id, kind="booked", actor="voice_agent",
                             detail={"call_id": str(call.id), "action_id": str(action.id)}))
     action.status, action.resolved_at, action.appointment_id = "confirmed", now(), appointment.id
-    await emit(db, "appointment.booked", appointment_payload(appointment))
+    await emit(db, call.organization_id, "appointment.booked", appointment_payload(appointment))
     return {"result": "confirmed", "appointment_id": str(appointment.id), "summary": action.summary}
 
 
@@ -355,7 +355,7 @@ async def capture_lead(db, call, payload: LeadInput):
         raise ToolError(422, "no_grounded_fields", "No lead details were found in the caller's words.")
     lead, changed = await upsert_lead(db, call, fields)
     if changed:
-        await emit(db, "lead.captured", {"lead_id": str(lead.id), "call_id": str(call.id), "agent_id": str(call.agent_id),
+        await emit(db, call.organization_id, "lead.captured", {"lead_id": str(lead.id), "call_id": str(call.id), "agent_id": str(call.agent_id),
                                          **{key: getattr(lead, key) for key in ("name", "email", "phone", "company", "service")}})
     return {"lead_id": str(lead.id), "updated": changed, "fields": sorted(fields)}
 
@@ -415,10 +415,13 @@ async def audit(db, call, tool, key, body, started, error=None, result=None):
     if status == 429 or status >= 500:
         key = f"{key[:80]}:retryable:{uuid4().hex}"
     db.add(ToolExecution(
-        call_id=call.id, agent_id=call.agent_id, tool=tool, idempotency_key=key, http_status=status,
+        organization_id=call.organization_id, call_id=call.id, agent_id=call.agent_id, tool=tool, idempotency_key=key, http_status=status,
         status="succeeded" if error is None else "failed" if status >= 500 else "rejected",
         error_code=error.code if error else None, request=redact(body), response=response,
         duration_ms=int((clock.monotonic() - started) * 1000)))
+    if error is None:
+        from .organizations import record_usage
+        await record_usage(db, call.organization_id, "tool_call", 1, f"tool:{call.id}:{tool}:{key}", call_id=call.id)
     return JSONResponse(response, status)
 
 

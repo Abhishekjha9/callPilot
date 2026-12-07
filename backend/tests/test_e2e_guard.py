@@ -18,7 +18,8 @@ class GuardTests(unittest.TestCase):
         self.safe = {"DATABASE_URL": "postgresql+asyncpg://u@127.0.0.1:55432/callpilot_test",
                      "RECORDING_DIR": str(self.root / "recordings"),
                      "CALLPILOT_SECRET_FILE": str(self.root / "secrets.json"),
-                     "CALLPILOT_SECRETS_KEY_FILE": str(self.root / "secrets.key")}
+                     "CALLPILOT_SECRETS_KEY_FILE": str(self.root / "secrets.key"),
+                     "CALLPILOT_MAIL_DIR": str(self.root / "mail")}
 
     def problems(self, env, *urls):
         with patch.dict(os.environ, env, clear=True):

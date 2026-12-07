@@ -17,7 +17,7 @@ from backend.app.leads import LeadDraft, save_extracted_lead, supported
 from backend.app.main import app
 from backend.app.models import ALEX_ID, Call, LeadCall
 from backend.app.worker import Analysis
-from backend.tests.support import reset_test_database
+from backend.tests.support import TEST_PASSWORD, create_user, reset_test_database, sign_in
 
 
 class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
@@ -58,7 +58,7 @@ class StudioTests(unittest.TestCase):
         return response.json()
 
     def login(self):
-        self.body(self.client.post("/api/dashboard/login", json={"key": "studio-test-dashboard"}))
+        sign_in(self.client)
 
     def token(self, **payload):
         token = self.body(self.client.post("/api/livekit/token", json=payload))
@@ -71,6 +71,7 @@ class StudioTests(unittest.TestCase):
         return self.body(self.client.post("/api/agents", json=payload), 201), payload
 
     def test_consent_authorization_and_stop(self):
+        self.login()
         undecided, _ = self.token()
         declined, _ = self.token(recording_consent=False)
         granted, _ = self.token(recording_consent=True)
@@ -80,7 +81,6 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(self.client.post(route + "/stopped").status_code, 403)
         headers = {"Authorization": "Bearer " + granted["recordingToken"]}
         self.body(self.client.post(route + "/stopped", headers=headers))
-        self.login()
         for value, token in (("undecided", undecided), ("declined", declined), ("granted", granted)):
             call = self.body(self.client.get("/api/calls/" + token["callId"]))
             self.assertEqual(call["recording_consent"], value)
@@ -118,7 +118,7 @@ class StudioTests(unittest.TestCase):
         self.body(self.client.delete("/api/knowledge/" + a["id"]))
         self.assertEqual(self.body(self.client.post(internal + "/knowledge", headers=self.service,
                                                   json={"query": "onboarding phrase"})), [])
-        self.body(self.client.post("/api/dashboard/logout"))
+        self.body(self.client.post("/api/auth/logout"))
         self.assertEqual(self.client.post("/api/livekit/token", json={"agent_id": second["id"]}).status_code, 401)
 
     def test_identical_caller_evidence_stays_separate_and_manual_edit_wins(self):

@@ -11,7 +11,8 @@ from .database import now
 from .lifecycle import sessions
 from .models import (ALEX_ID, Agent, AgentKnowledge, AgentTool, AvailabilityException, AvailabilityRule, Call,
                      KnowledgeSource, SchedulingSettings)
-from .security import check_origin, dashboard_required, service_required
+from .auth import admin_required, dashboard_required, tenant
+from .security import check_origin, service_required
 
 router = APIRouter(prefix="/api/agents", dependencies=[Depends(dashboard_required)])
 internal = APIRouter(prefix="/api/internal/calls", dependencies=[Depends(service_required)])
@@ -78,8 +79,9 @@ def serialize_agent(agent, ids, tools=()):
                        archived_at=agent.archived_at, is_default=agent.id == ALEX_ID)
 
 
-async def get_agent(db, agent_id, lock=False):
-    agent = await db.get(Agent, agent_id, with_for_update=lock)
+async def get_agent(db, agent_id, organization_id, lock=False):
+    query = select(Agent).where(Agent.id == agent_id, Agent.organization_id == organization_id)
+    agent = await db.scalar(query.with_for_update() if lock else query)
     if not agent:
         raise HTTPException(404, "Agent not found.")
     return agent
@@ -89,7 +91,8 @@ async def save(db, agent, payload):
     if payload.voice not in voices():
         raise HTTPException(422, "Select an installed English Piper voice.")
     ids = set(payload.knowledge_ids)
-    installed = set(await db.scalars(select(KnowledgeSource.id).where(KnowledgeSource.id.in_(ids))))
+    installed = set(await db.scalars(select(KnowledgeSource.id).where(
+        KnowledgeSource.id.in_(ids), KnowledgeSource.organization_id == agent.organization_id)))
     if ids != installed:
         raise HTTPException(422, "One or more knowledge sources are unavailable.")
     if agent.id == ALEX_ID and not payload.active:
@@ -99,7 +102,8 @@ async def save(db, agent, payload):
     agent.updated_at = now()
     await db.flush()
     await db.execute(delete(AgentKnowledge).where(AgentKnowledge.agent_id == agent.id))
-    db.add_all([AgentKnowledge(agent_id=agent.id, source_id=source_id) for source_id in ids])
+    db.add_all([AgentKnowledge(organization_id=agent.organization_id, agent_id=agent.id, source_id=source_id)
+                for source_id in ids])
     await db.execute(delete(AgentTool).where(AgentTool.agent_id == agent.id))
     db.add_all([AgentTool(agent_id=agent.id, tool=tool) for tool in payload.tools])
     if SCHEDULING_TOOLS & set(payload.tools) and await db.get(SchedulingSettings, agent.id) is None:
@@ -115,20 +119,23 @@ def voice_options() -> list[str]:
 @router.get("")
 async def list_agents(request: Request) -> list[AgentResult]:
     async with sessions(request)() as db:
-        agents = (await db.scalars(select(Agent).order_by(Agent.archived_at.is_not(None), Agent.name, Agent.id))).all()
+        organization_id = tenant(request)
+        agents = (await db.scalars(select(Agent).where(Agent.organization_id == organization_id).order_by(
+            Agent.archived_at.is_not(None), Agent.name, Agent.id))).all()
         links, tools = {}, {}
-        for item in await db.scalars(select(AgentKnowledge)):
+        for item in await db.scalars(select(AgentKnowledge).where(AgentKnowledge.organization_id == organization_id)):
             links.setdefault(item.agent_id, []).append(item.source_id)
-        for item in await db.scalars(select(AgentTool)):
+        for item in await db.scalars(select(AgentTool).join(Agent, Agent.id == AgentTool.agent_id).where(
+                Agent.organization_id == organization_id)):
             tools.setdefault(item.agent_id, []).append(item.tool)
         return [serialize_agent(agent, links.get(agent.id, []), tools.get(agent.id, [])) for agent in agents]
 
 
-@router.post("", status_code=201)
+@router.post("", status_code=201, dependencies=[Depends(admin_required)])
 async def create(request: Request, payload: AgentInput) -> AgentResult:
     check_origin(request)
     async with sessions(request).begin() as db:
-        agent = Agent(id=uuid4())
+        agent = Agent(id=uuid4(), organization_id=tenant(request))
         db.add(agent)
         with db.no_autoflush:
             return await save(db, agent, payload)
@@ -137,29 +144,29 @@ async def create(request: Request, payload: AgentInput) -> AgentResult:
 @router.get("/{agent_id}")
 async def detail(request: Request, agent_id: UUID) -> AgentResult:
     async with sessions(request)() as db:
-        return serialize_agent(await get_agent(db, agent_id), await associations(db, agent_id),
+        return serialize_agent(await get_agent(db, agent_id, tenant(request)), await associations(db, agent_id),
                                await enabled_tools(db, agent_id))
 
 
-@router.put("/{agent_id}")
+@router.put("/{agent_id}", dependencies=[Depends(admin_required)])
 async def update(request: Request, agent_id: UUID, payload: AgentInput) -> AgentResult:
     check_origin(request)
     async with sessions(request).begin() as db:
-        agent = await get_agent(db, agent_id, lock=True)
+        agent = await get_agent(db, agent_id, tenant(request), lock=True)
         if agent.archived_at:
             raise HTTPException(409, "Archived agents are read-only. Duplicate this agent to edit it.")
         return await save(db, agent, payload)
 
 
-@router.post("/{agent_id}/duplicate", status_code=201)
+@router.post("/{agent_id}/duplicate", status_code=201, dependencies=[Depends(admin_required)])
 async def duplicate(request: Request, agent_id: UUID) -> AgentResult:
     check_origin(request)
     async with sessions(request).begin() as db:
-        agent = await get_agent(db, agent_id, lock=True)
+        agent = await get_agent(db, agent_id, tenant(request), lock=True)
         values = serialize_agent(agent, await associations(db, agent_id), await enabled_tools(db, agent_id)).model_dump(
             include=set(AgentInput.model_fields))
         payload = AgentInput(**(values | {"name": agent.name[:73] + " (copy)", "active": False}))
-        clone = Agent(id=uuid4())
+        clone = Agent(id=uuid4(), organization_id=agent.organization_id)
         db.add(clone)
         with db.no_autoflush:
             result = await save(db, clone, payload)
@@ -185,22 +192,24 @@ async def copy_schedule(db, source_id, target_id):
                                      end_time=item.end_time, note=item.note))
 
 
-@router.post("/{agent_id}/archive")
+@router.post("/{agent_id}/archive", dependencies=[Depends(admin_required)])
 async def archive(request: Request, agent_id: UUID) -> AgentResult:
     check_origin(request)
-    if agent_id == ALEX_ID:
-        raise HTTPException(409, "The default agent cannot be archived.")
     async with sessions(request).begin() as db:
-        agent = await get_agent(db, agent_id, lock=True)
+        agent = await get_agent(db, agent_id, tenant(request), lock=True)
+        if agent_id == ALEX_ID:
+            raise HTTPException(409, "The default agent cannot be archived.")
         agent.archived_at = agent.archived_at or now()
         agent.active = False
         agent.updated_at = now()
         return serialize_agent(agent, await associations(db, agent_id), await enabled_tools(db, agent_id))
 
 
-async def snapshot(db, agent_id, *, testing=False):
+async def snapshot(db, agent_id, *, organization_id=None, testing=False):
+    """The frozen configuration for a new call. organization_id, when given, must own the agent."""
     agent = await db.get(Agent, agent_id, with_for_update={"read": True})
-    if not agent or agent.archived_at or (not agent.active and not testing):
+    if (not agent or agent.archived_at or (not agent.active and not testing)
+            or (organization_id is not None and agent.organization_id != organization_id)):
         raise HTTPException(404, "This agent is unavailable.")
     config = AgentInput.model_validate(agent).model_dump(exclude={"knowledge_ids", "active", "tools"})
     sources = await db.execute(select(KnowledgeSource.id, KnowledgeSource.revision).join(

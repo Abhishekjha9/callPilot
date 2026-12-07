@@ -27,7 +27,7 @@ import httpx
 import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from e2e_guard import require_isolated  # noqa: E402
+from e2e_guard import require_isolated, sign_in_synthetic  # noqa: E402
 from browser_e2e import create_agent  # noqa: E402
 import voice_e2e  # noqa: E402
 from voice_e2e import API, RATE, open_call, piper_voice, synthesize  # noqa: E402
@@ -196,7 +196,7 @@ async def phase(label, count, client, agent_id, voice, sampler, metrics_file):
 async def main(args):
     require_isolated(API, os.getenv("LIVEKIT_URL", "ws://127.0.0.1:7880"))
     client = httpx.Client(base_url=API, timeout=15)
-    client.post("/api/dashboard/login", json={"key": os.environ["DASHBOARD_KEY"]}).raise_for_status()
+    sign_in_synthetic(client)
     agent_id = args.agent_id or create_agent(API)
     voice = await asyncio.to_thread(piper_voice, "en_US-amy-low")
     sampler = Sampler()

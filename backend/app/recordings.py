@@ -16,7 +16,8 @@ from .config import ROOT
 from .database import now
 from .lifecycle import sessions
 from .models import Call, Recording
-from .security import check_origin, dashboard_required, digest
+from .auth import admin_required, dashboard_required, tenant
+from .security import check_origin, digest
 
 log = logging.getLogger("callpilot.recordings")
 router = APIRouter(prefix="/api/calls")
@@ -137,6 +138,9 @@ async def upload(request: Request, call_id: UUID, x_recording_duration: int = He
         row.duration_seconds = round(measured) if measured is not None else x_recording_duration
         row.size_bytes = len(data)
         row.status = call.recording_status = "ready"
+        from .organizations import record_usage
+        await record_usage(db, call.organization_id, "recording_bytes", row.size_bytes, f"recording:{row.id}:bytes",
+                           call_id=call.id)
     return {"status": "ready"}
 
 
@@ -165,7 +169,9 @@ async def failed(request: Request, call_id: UUID):
 
 async def media(request, call_id, download=False):
     async with sessions(request)() as db:
-        row = await db.scalar(select(Recording).where(Recording.call_id == call_id, Recording.status == "ready"))
+        # Files are served only through a row of the caller's own organization; the path never comes from a client.
+        row = await db.scalar(select(Recording).where(Recording.call_id == call_id, Recording.status == "ready",
+                                                      Recording.organization_id == tenant(request)))
         if not row or not row.storage_path or row.created_at < now() - timedelta(days=retention_days()):
             raise HTTPException(404, "Recording is unavailable.")
         path = LocalRecordingStorage().path(row.storage_path)
@@ -181,7 +187,7 @@ async def playback(request: Request, call_id: UUID):
     return await media(request, call_id)
 
 
-@router.get("/{call_id}/recording/download", dependencies=[Depends(dashboard_required)])
+@router.get("/{call_id}/recording/download", dependencies=[Depends(admin_required)])
 async def download(request: Request, call_id: UUID):
     return await media(request, call_id, True)
 
@@ -195,11 +201,12 @@ async def delete_recording(call, row):
     call.recording_token_hash = None
 
 
-@router.delete("/{call_id}/recording", dependencies=[Depends(dashboard_required)])
+@router.delete("/{call_id}/recording", dependencies=[Depends(admin_required)])
 async def remove(request: Request, call_id: UUID):
     check_origin(request)
     async with sessions(request).begin() as db:
-        call = await db.get(Call, call_id, with_for_update=True)
+        call = await db.scalar(select(Call).where(Call.id == call_id, Call.organization_id == tenant(request))
+                               .with_for_update())
         row = await db.scalar(select(Recording).where(Recording.call_id == call_id))
         if call is None or row is None:
             raise HTTPException(404, "No recording for this call.")

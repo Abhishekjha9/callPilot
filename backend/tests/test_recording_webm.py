@@ -107,7 +107,9 @@ class UploadTests(unittest.TestCase):
     def test_upload_is_finalized_and_backfill_keeps_originals(self):
         from backend.app.recording_admin import finalize_existing
         original = streaming_webm(seconds=4)
+        from backend.tests.support import sign_in
         with TestClient(app_module()) as client:
+            sign_in(client)
             session = client.post("/api/livekit/token", json={"recording_consent": True}).json()
             response = client.put(f"/api/calls/{session['callId']}/recording", content=original, headers={
                 "Authorization": "Bearer " + session["recordingToken"], "Content-Type": "audio/webm",
