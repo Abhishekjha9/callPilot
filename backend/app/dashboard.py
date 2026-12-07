@@ -62,6 +62,7 @@ class CallRow(BaseModel):
     # Checked on every read and never written back: a "ready" recording whose file is missing stays "ready" in
     # the database (for recovery) and is reported here as unavailable.
     recording_file_available: bool | None = None
+    recording_unavailable_reason: str | None = None
     summary_status: str | None
 
 
@@ -115,7 +116,7 @@ class Overview(BaseModel):
 
 
 def rows():
-    return select(Call, Agent, SummaryJob.status, Recording.storage_path).join(Agent, Agent.id == Call.agent_id).outerjoin(
+    return select(Call, Agent, SummaryJob.status, Recording.storage_path, Recording.unavailable_reason).join(Agent, Agent.id == Call.agent_id).outerjoin(
         SummaryJob, SummaryJob.call_id == Call.id
     ).outerjoin(Recording, Recording.call_id == Call.id)
 
@@ -130,7 +131,7 @@ def file_available(status, storage_path):
 
 
 def serialize(row):
-    call, agent, summary_status, storage_path = row
+    call, agent, summary_status, storage_path, unavailable_reason = row
     return CallRow(
         id=call.id, agent_id=agent.id, agent_name=(call.agent_snapshot or {}).get("name", agent.name),
         agent_description=(call.agent_snapshot or {}).get("description", agent.description),
@@ -139,6 +140,7 @@ def serialize(row):
         disconnect_reason=call.disconnect_reason, recording_status=call.recording_status, recording_consent=call.recording_consent,
         recording_stopped_at=call.recording_stopped_at, summary_status=summary_status,
         recording_file_available=file_available(call.recording_status, storage_path),
+        recording_unavailable_reason=unavailable_reason if call.recording_status == "unavailable" else None,
     )
 
 

@@ -224,5 +224,48 @@ class RecordingIsolationTests(unittest.TestCase):
             return list(await db.scalars(select(Recording.status)))
 
 
+    def test_mark_unavailable_keeps_rows_and_never_touches_files(self):
+        from backend.app.recording_admin import mark_unavailable
+        from backend.app.models import Summary, Transcript
+        present = self.file(self.root)
+        self.run_async(lambda factory: self._old_recording(factory, present.name, days=400))
+        self.run_async(lambda factory: self._old_recording(factory, f"{uuid4()}.webm", days=400))
+        keys = self.run_async(lambda factory: self._keys(factory))
+        lost = next(UUID_(c) for c, k in keys.items() if k != present.name)
+        kept = next(UUID_(c) for c, k in keys.items() if k == present.name)
+        before = self.snapshot(self.root)
+
+        preview = self.run_async(lambda factory: mark_unavailable(factory, [lost, kept], "Synthetic loss.", apply=False))
+        self.assertEqual((preview["marked"], preview["skipped"]), ([str(lost)], {str(kept): "file is present"}))
+        self.assertEqual(sorted(self.run_async(lambda factory: self._statuses(factory))), ["ready", "ready"])
+
+        applied = self.run_async(lambda factory: mark_unavailable(factory, [lost], "Synthetic loss.", apply=True))
+        self.assertEqual(applied["marked"], [str(lost)])
+        again = self.run_async(lambda factory: mark_unavailable(factory, [lost], "x", apply=True))
+        self.assertEqual(again["skipped"], {str(lost): "status is unavailable"})
+        self.assertEqual(self.snapshot(self.root), before)  # no file was created, moved or removed
+
+        with patch.dict(os.environ, {"RECORDING_RETENTION_ENABLED": "1"}):
+            report = self.run_async(lambda factory: maintain_recordings(factory, dry_run=True))
+        self.assertNotIn(str(lost), report.expired)  # retention never converts a lost recording to "deleted"
+
+        from fastapi.testclient import TestClient
+        from backend.app.main import app
+        env = {"LIVEKIT_URL": "ws://127.0.0.1:7880", "LIVEKIT_API_KEY": "isolation-key",
+               "LIVEKIT_API_SECRET": "isolation-secret-with-sufficient-length", "DASHBOARD_KEY": "isolation-dashboard"}
+        with patch.dict(os.environ, env), TestClient(app) as client:
+            client.post("/api/dashboard/login", json={"key": "isolation-dashboard"}).raise_for_status()
+            row = client.get(f"/api/calls/{lost}").json()
+            self.assertEqual((row["recording_status"], row["recording_unavailable_reason"], row["recording_file_available"]),
+                             ("unavailable", "Synthetic loss.", None))
+            self.assertEqual(client.get(f"/api/calls/{lost}/recording").status_code, 404)
+            self.assertEqual(client.get(f"/api/calls/{lost}/transcript").status_code, 200)
+
+
+def UUID_(value):
+    from uuid import UUID
+    return UUID(value)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -64,6 +64,7 @@ export type Call = {
   recording_consent: "granted" | "declined" | "undecided";
   recording_stopped_at: string | null;
   recording_file_available: boolean | null;
+  recording_unavailable_reason: string | null;
   summary_status: string | null;
 };
 

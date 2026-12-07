@@ -1,5 +1,7 @@
 import asyncio
 import hmac
+import io
+import logging
 import os
 import tempfile
 from datetime import timedelta
@@ -16,6 +18,7 @@ from .lifecycle import sessions
 from .models import Call, Recording
 from .security import check_origin, dashboard_required, digest
 
+log = logging.getLogger("callpilot.recordings")
 router = APIRouter(prefix="/api/calls")
 LIMIT = 32 * 1024 * 1024
 EXTENSIONS = {"audio/webm": "webm", "audio/mp4": "m4a", "audio/ogg": "ogg"}
@@ -44,6 +47,40 @@ class LocalRecordingStorage:
 
     def delete(self, key):
         self.path(key).unlink(missing_ok=True)
+
+
+def finalize_webm(data: bytes) -> tuple[bytes, float | None]:
+    """Rewrite a MediaRecorder WebM so players know its duration and can seek.
+
+    Chrome's MediaRecorder streams WebM without a Duration element or Cues (a seek index), so the dashboard
+    player showed no total time and could not seek. Remuxing copies the Opus packets unchanged into a new
+    container. Nothing is re-encoded, and the decoded audio is identical. If remuxing fails for any reason,
+    the original bytes are kept.
+    """
+    import av  # PyAV is already installed with faster-whisper and LiveKit Agents
+
+    try:
+        with av.open(io.BytesIO(data), format="webm") as source:
+            stream = source.streams.audio[0]
+            output = io.BytesIO()
+            with av.open(output, mode="w", format="webm") as target:
+                copy = target.add_stream_from_template(stream)
+                packets = 0
+                for packet in source.demux(stream):
+                    if packet.dts is None:
+                        continue  # the demuxer's final flush packet
+                    packet.stream = copy
+                    target.mux(packet)
+                    packets += 1
+        fixed = output.getvalue()
+        with av.open(io.BytesIO(fixed), format="webm") as check:
+            duration = check.duration / 1_000_000 if check.duration else None
+        if not packets or duration is None or not fixed.startswith(b"\x1aE\xdf\xa3"):
+            raise ValueError("remux produced no usable audio")
+        return fixed, duration
+    except Exception as error:  # never lose a recording because the remux failed
+        log.warning("Keeping the original WebM recording; remux failed: %s", type(error).__name__)
+        return data, None
 
 
 def retention_days():
@@ -92,9 +129,13 @@ async def upload(request: Request, call_id: UUID, x_recording_duration: int = He
         if not row or row.status not in ("pending", "incomplete", "failed"):
             raise HTTPException(409, "Recording cannot be uploaded in its current state.")
         key = f"{row.id}.{EXTENSIONS[mime]}"
+        measured = None
+        if mime == "audio/webm":
+            data, measured = await asyncio.to_thread(finalize_webm, bytes(data))
         await asyncio.to_thread(store.write, key, data)
         row.storage_path, row.mime_type = key, mime
-        row.duration_seconds, row.size_bytes = x_recording_duration, len(data)
+        row.duration_seconds = round(measured) if measured is not None else x_recording_duration
+        row.size_bytes = len(data)
         row.status = call.recording_status = "ready"
     return {"status": "ready"}
 

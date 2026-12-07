@@ -25,7 +25,7 @@ from .appointments import router as appointment_router
 from .tools import router as tool_router
 from .integrations import inbound as inbound_router, router as integration_router
 from .secretbox import KeyUnavailable, SecretCorrupted
-from .storage_guard import enforce_environment
+from .storage_guard import enforce_environment, is_test_environment
 from .security import ORIGIN, check_origin, dashboard_required, digest
 
 AGENT_NAME = "callpilot-alex"
@@ -81,7 +81,9 @@ async def private_api(request: Request, call_next):
 
 @app.get("/health")
 def health(request: Request):
-    return {"status": "ok", "livekitConfigured": request.app.state.livekit is not None}
+    # testEnvironment lets local end-to-end harnesses refuse to run against a production backend.
+    return {"status": "ok", "livekitConfigured": request.app.state.livekit is not None,
+            "testEnvironment": is_test_environment()}
 
 
 @app.get("/api/config")

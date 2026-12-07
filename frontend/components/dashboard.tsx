@@ -242,9 +242,11 @@ export function CallDetail() {
       </section>
       <div>
         <section className="dash-card">
-          <div className="dashboard-heading"><h2>Recording</h2><span className="dash-pill" data-status={recordingMissing(data) ? "failed" : undefined}>{recordingMissing(data) ? "Unavailable" : label(data.recording_status)}</span></div>
+          <div className="dashboard-heading"><h2>Recording</h2><span className="dash-pill" data-status={recordingMissing(data) || data.recording_status === "unavailable" ? "failed" : undefined}>{recordingMissing(data) ? "Unavailable" : label(data.recording_status)}</span></div>
           <p>Consent {label(data.recording_consent)}{data.recording_stopped_at && " · Stopped " + formatDate(data.recording_stopped_at)}</p>
-          {recordingMissing(data) ? <p className="dash-error" role="status">{RECORDING_MISSING} Playback and download are disabled
+          {data.recording_status === "unavailable" ? <p className="dash-error" role="status">Recording permanently unavailable — the
+            audio file could not be recovered.{data.recording_unavailable_reason && " " + data.recording_unavailable_reason} The call,
+            transcript and summary are unaffected.</p> : recordingMissing(data) ? <p className="dash-error" role="status">{RECORDING_MISSING} Playback and download are disabled
             until the file is restored. The call, transcript and summary are unaffected.</p> : data.recording_status === "ready" ? <>
             <audio controls preload="metadata" src={recording} aria-label="Call recording" onError={() => setError("Recording playback is unavailable.")} />
             <div className="record-actions">

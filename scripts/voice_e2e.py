@@ -5,6 +5,7 @@ differs from the agent's), published as a LiveKit audio track, and transcribed b
 speech-to-text. The agent's reply arrives as LiveKit audio; this script transcribes it with faster-whisper to
 check what was actually spoken. Every name and detail is synthetic. It only talks to local services.
 
+It refuses to run outside the isolated test environment (see scripts/e2e_guard.py).
 Run it while livekit-server, Ollama, the backend, the worker and the agent are running:
     HF_HOME=voice-agent/models/huggingface .venv/bin/python scripts/voice_e2e.py --agent-id <uuid> --script booking
 """
@@ -22,6 +23,9 @@ import httpx
 import numpy as np
 from dotenv import load_dotenv
 from livekit import rtc
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2e_guard import require_isolated  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -169,6 +173,7 @@ SCRIPTS = {
 
 
 async def run(args):
+    require_isolated(API, os.getenv("LIVEKIT_URL", "ws://127.0.0.1:7880"))
     client = httpx.Client(base_url=API, timeout=15)
     client.post("/api/dashboard/login", json={"key": os.environ["DASHBOARD_KEY"]}).raise_for_status()
     voice, stt = await asyncio.to_thread(piper_voice, args.caller_voice), await asyncio.to_thread(whisper_model)

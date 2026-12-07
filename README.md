@@ -115,12 +115,78 @@ The voice menu lists installed English Piper model and configuration pairs. To i
   - Retention deletion is off in test environments unless `RECORDING_RETENTION_ENABLED=1` is set.
   - To preview cleanup without changing anything, run `.venv/bin/python -m backend.app.storage_guard check|dry-run`, or set `RECORDING_CLEANUP_DRY_RUN=1` for the worker.
 - **Missing recording files.** If a recording is marked ready but its file is missing, the dashboard shows "Recording unavailable — recovery pending." and disables playback, download and deletion. The database status is never changed by this check.
-- **Call capacity.** `CALLPILOT_MAX_CONCURRENT_CALLS` defaults to 1, and the backend and voice worker both read it. When every line is in use, the backend refuses new calls with HTTP 503 and the message "All lines are busy". The voice worker reports load as call slots in use rather than CPU. If no agent joins within 20 seconds, the browser ends the call and says the assistant is busy or unavailable. Raise the limit only after measuring latency with that many simultaneous calls.
-- **Live voice check.** This runs without a browser and needs all services running. Pass an agent that has scheduling tools enabled:
+- **Permanently unavailable recordings.** When a lost file cannot be recovered, mark it explicitly. This keeps the call, transcript, summary and recording row, never touches files, and only acts on `ready` rows whose file is missing. It is a dry run unless `--apply` is given:
   ```bash
-  HF_HOME=voice-agent/models/huggingface .venv/bin/python scripts/voice_e2e.py --agent-id <uuid> --script booking decline interrupt
+  .venv/bin/python -m backend.app.recording_admin mark-unavailable --reason "Why the file is gone" <call-id> [<call-id> ...] [--apply]
   ```
-  A synthetic caller speaks through LiveKit, and the agent's audio is transcribed so you can check it. The script creates real calls and appointments, so run it against a test database.
+  The dashboard then shows "Recording permanently unavailable", with the reason. Retention cleanup skips these rows.
+- **Recording duration and seeking.** Chrome's MediaRecorder writes WebM without a duration or a seek index (Cues), so players showed no length and could not seek. Uploads are now remuxed with PyAV: the Opus packets are copied unchanged, so the decoded audio is identical. If remuxing fails, the original bytes are kept, and the stored duration is the measured one rather than the browser's claim. To repair recordings uploaded earlier (dry run unless `--apply`; originals are kept under `.originals/` in the recording directory):
+  ```bash
+  .venv/bin/python -m backend.app.recording_admin finalize-webm [--apply]
+  ```
+- **Call capacity.** `CALLPILOT_MAX_CONCURRENT_CALLS` defaults to 1, and the backend and voice worker both read it. When every line is in use, the backend refuses new calls with HTTP 503 and the message "All lines are busy". The voice worker reports load as call slots in use rather than CPU, and keeps one warm process per slot. With fewer warm processes than slots, LiveKit Agents refuses the second of two simultaneous calls. If no agent joins within 20 seconds, the browser ends the call and says the assistant is busy or unavailable. See "Benchmark" before raising the limit.
+
+### Isolated end-to-end environment
+
+All harnesses call `scripts/e2e_guard.py` first. They refuse to run unless:
+- the API, frontend and LiveKit URLs are loopback addresses
+- `DATABASE_URL` names a database ending in `_test`
+- `RECORDING_DIR`, `CALLPILOT_SECRET_FILE` and `CALLPILOT_SECRETS_KEY_FILE` are explicit, non-production paths that the storage guard accepts
+- the running backend reports `"testEnvironment": true` on `/health`
+
+```bash
+.venv/bin/python scripts/e2e_guard.py init-env /tmp/callpilot-e2e   # synthetic keys, values never printed
+source /tmp/callpilot-e2e/env
+# start livekit-server --dev --bind 127.0.0.1, then scripts/run.sh ollama|backend|worker|agent|frontend with this env
+.venv/bin/python scripts/e2e_guard.py check
+```
+
+- **Live voice check, without a browser.** A synthetic caller speaks through LiveKit, and the agent's audio is transcribed so you can check it. Pass an agent with scheduling tools enabled:
+  ```bash
+  .venv/bin/python scripts/voice_e2e.py --agent-id <uuid> --script booking decline interrupt
+  ```
+- **Browser check.** This drives the real frontend in headless Chrome with a fresh profile. A synthetic caller recording feeds Chrome's fake microphone, and microphone permission is granted or denied per origin. The script creates its own synthetic agent and exits non-zero if any mode fails. `call` needs the voice agent running; `noagent` needs it stopped.
+  ```bash
+  .venv/bin/python scripts/browser_e2e.py call denied --work /tmp/callpilot-e2e
+  .venv/bin/python scripts/browser_e2e.py playback --call-id <call with a ready recording> --work /tmp/callpilot-e2e
+  .venv/bin/python scripts/browser_e2e.py missing --call-id <call whose file is missing> --work /tmp/callpilot-e2e
+  .venv/bin/python scripts/browser_e2e.py noagent --work /tmp/callpilot-e2e
+  ```
+
+### Benchmark
+
+`scripts/voice_benchmark.py` runs one call, then two simultaneous calls. Each synthetic caller asks two general questions, which go to the LLM, and makes three scheduling turns, which use tools and are spoken without the LLM. The script reports:
+- the caller's response latency, from the end of the caller's speech to the first agent audio
+- per-stage agent timings, from the agent's metrics file
+- CPU and RAM of each service, sampled every 0.5 s
+
+Start the backend and agent for the benchmark only with `CALLPILOT_MAX_CONCURRENT_CALLS=2`, and start the agent with `CALLPILOT_METRICS_FILE=<path>`:
+```bash
+.venv/bin/python scripts/voice_benchmark.py --metrics-file "$CALLPILOT_METRICS_FILE" --out bench.json
+```
+
+Results on 2026-12-07 (8-core Apple Silicon, 8 GB RAM, llama3.2:3b on Ollama/Metal, faster-whisper base.en int8 on CPU, Piper). Two rounds were run; all 6 calls completed.
+
+| | 1 call | 2 simultaneous calls |
+|---|---|---|
+| Response latency, general question (median / max) | 4.2 s / 4.8 s | 6.9 s / 10.5 s |
+| Response latency, scheduling turn (median / max) | 2.4 s / 2.7 s | 2.7 s / 3.6 s |
+| STT transcription time (mean / max) | 0.48 s / 1.0 s | 0.91 s / 2.8 s |
+| End-of-turn delay (mean) | 1.2 s | 2.1 s |
+| LLM time to first token (mean / max) | 0.53 s / 1.0 s | 1.2 s / 2.7 s |
+| LLM total, tokens/s (mean) | 1.8 s, 18 tok/s | 2.2 s, 12 tok/s |
+| TTS time to first byte (mean / max) | 0.18 s / 0.43 s | 0.51 s / 4.0 s |
+| Voice-agent CPU (mean / peak, 100% = 1 core) | 34% / 335% | 65–72% / 559% |
+| Voice-agent RSS (peak) | 620–640 MB | 750–950 MB |
+| Ollama RSS / CPU | 2.5 GB / ~1% (runs on the GPU, which is not sampled) | same |
+| Machine CPU (mean / p90) | 22–27% / 29–45% | 29–36% / 49–56% |
+
+Notes:
+- Scheduling turns skip the LLM, so they stay fast under load.
+- General questions slow down by about 65% at the median, and worst cases double. CPU-bound Whisper transcription and turn detection in the two calls compete with each other.
+- RAM use rises by only about 0.2 to 0.3 GB.
+
+Keep the default at 1. Two simultaneous calls work correctly, but general answers become sluggish (7 to 10 s). Raise the limit only on faster hardware, after re-running this benchmark.
 
 ## Verify
 

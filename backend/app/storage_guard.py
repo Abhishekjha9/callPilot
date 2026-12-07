@@ -166,6 +166,8 @@ async def claim(db, store: LocalRecordingStorage, referenced: set[str], *, dry_r
     marker = read_marker(root)
     row = await db.get(StorageClaim, "recordings")
     if row is not None:
+        if row.root != str(root):
+            return False, "this database already owns a different recording directory"
         if marker is None:
             return False, "this database claimed the directory but its marker is missing"
         if marker.get("token") != row.token or row.root != str(root):
@@ -207,7 +209,7 @@ async def maintain_recordings(factory, sweep=False, dry_run=None) -> Report:
     deadline = now() - timedelta(days=retention_days())
     conditions = [and_(Recording.status == "pending", Call.ended_at < now() - timedelta(minutes=5))]
     if report.retention_enabled:
-        conditions.append(and_(Recording.status != "deleted", Recording.created_at < deadline))
+        conditions.append(and_(Recording.status.not_in(("deleted", "unavailable")), Recording.created_at < deadline))
     async with factory() as db:
         async with db.begin():
             query = select(Call, Recording).join(Recording, Recording.call_id == Call.id).where(or_(*conditions))

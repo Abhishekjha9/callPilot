@@ -31,8 +31,11 @@ def call_load(server: AgentServer) -> float:
     return min(1.0, len(server.active_jobs) / max_concurrent_calls())
 
 
-server = AgentServer(num_idle_processes=1, initialize_process_timeout=25, host="127.0.0.1", port=0,
-                     load_fnc=call_load, load_threshold=0.99)
+# One warm process per call slot. Besides starting a second call faster, this is required for correctness: while no
+# job is running, LiveKit estimates a job's load as load_threshold / num_idle_processes. With one idle process and
+# two slots, a single reserved request already counted as 0.99, so the second of two simultaneous calls was refused.
+server = AgentServer(num_idle_processes=max_concurrent_calls(), initialize_process_timeout=25, host="127.0.0.1",
+                     port=0, load_fnc=call_load, load_threshold=0.99)
 logger = logging.getLogger("callpilot")
 
 
@@ -43,6 +46,31 @@ def prewarm(process: JobProcess):
 
 
 server.setup_fnc = prewarm
+
+METRIC_FIELDS = ("duration", "audio_duration", "ttft", "ttfb", "tokens_per_second", "prompt_tokens",
+                 "completion_tokens", "end_of_utterance_delay", "transcription_delay", "cancelled")
+
+
+def record_metrics(session: AgentSession, room: str, path: str):
+    """Benchmark only (CALLPILOT_METRICS_FILE): append latency numbers as JSON lines. No transcript text is written."""
+    import json
+    import time
+
+    def write(kind, values):
+        with open(path, "a") as handle:
+            handle.write(json.dumps({"room": room, "kind": kind, "t": time.time(), **values}) + "\n")
+
+    @session.on("metrics_collected")
+    def on_metrics(event):
+        metric = event.metrics
+        write(metric.type, {name: getattr(metric, name) for name in METRIC_FIELDS
+                            if isinstance(getattr(metric, name, None), (int, float, bool))})
+
+    @session.on("conversation_item_added")
+    def on_item(event):
+        report = getattr(event.item, "metrics", None)
+        if report:
+            write("turn_" + event.item.role, {k: v for k, v in report.items() if isinstance(v, (int, float))})
 
 
 @server.rtc_session(agent_name="callpilot-alex")
@@ -89,6 +117,8 @@ async def entrypoint(ctx: JobContext):
         },
     )
     history.bind(session)
+    if os.getenv("CALLPILOT_METRICS_FILE"):
+        record_metrics(session, ctx.room.name, os.environ["CALLPILOT_METRICS_FILE"])
     provider_failed = asyncio.Event()
 
     @session.on("error")

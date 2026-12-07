@@ -39,7 +39,7 @@ class Call(Base):
     __tablename__ = "calls"
     __table_args__ = (
         CheckConstraint("status IN ('connecting','active','completed','failed','interrupted')"),
-        CheckConstraint("recording_status IN ('disabled','pending','ready','failed','incomplete','deleted')"),
+        CheckConstraint("recording_status IN ('disabled','pending','ready','failed','incomplete','deleted','unavailable')"),
         CheckConstraint("duration_seconds >= 0"),
         CheckConstraint("recording_consent IN ('undecided', 'declined', 'granted')", name="ck_calls_recording_consent"),
         Index("ix_calls_status_created", "status", "created_at"),
@@ -83,7 +83,7 @@ class Transcript(Base):
 class Recording(Base):
     __tablename__ = "recordings"
     __table_args__ = (
-        CheckConstraint("status IN ('pending','ready','failed','incomplete','deleted')"),
+        CheckConstraint("status IN ('pending','ready','failed','incomplete','deleted','unavailable')"),
         CheckConstraint("consent_status = 'granted' AND size_bytes >= 0 AND duration_seconds >= 0"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -95,6 +95,9 @@ class Recording(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending")
     consent_status: Mapped[str] = mapped_column(String(10), default="granted")
     created_at: Mapped[datetime] = mapped_column(default=now, index=True)
+    # "unavailable": the audio file is permanently lost but the row is kept (transcripts, summary and analytics stay).
+    unavailable_reason: Mapped[str | None] = mapped_column(Text)
+    unavailable_at: Mapped[datetime | None]
 
 
 class Summary(Base):

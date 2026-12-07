@@ -12,7 +12,7 @@ class TokenTests(unittest.TestCase):
     def test_missing_credentials(self):
         with patch.dict(os.environ, {"DATABASE_URL": "", "LIVEKIT_URL": "", "LIVEKIT_API_KEY": "", "LIVEKIT_API_SECRET": ""}):
             with TestClient(app) as client:
-                self.assertEqual(client.get("/health").json(), {"status": "ok", "livekitConfigured": False})
+                self.assertEqual(client.get("/health").json(), {"status": "ok", "livekitConfigured": False, "testEnvironment": False})
                 self.assertEqual(client.get("/api/config").json()["agentName"], "Alex")
                 self.assertEqual(client.post("/api/livekit/token").status_code, 503)
 
