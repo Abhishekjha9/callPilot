@@ -223,3 +223,7 @@ New accounts can create an organization from [Sign up](http://localhost:3000/sig
 Before upgrading an existing database, stop CallPilot processes that write to it, make a private PostgreSQL dump, and confirm that `pg_restore -l` can read it. Run `.venv/bin/alembic -c backend/alembic.ini upgrade head` with the intended database configured. Phase 5A assigns existing data to the default organization and preserves existing recording files. Give the first local user access with `.venv/bin/python -m backend.app.bootstrap_owner --email owner@example.test`. The command prompts for a password and can only create the first owner. After that, owners can invite additional members.
 
 Invitation and reset messages stay in the local outbox. Use `.venv/bin/python -m backend.app.mailer list` and `.venv/bin/python -m backend.app.mailer show MESSAGE_ID` to read them. The Organization page shows the active tenant’s monthly call, duration, recording, summary, and tool usage recorded after this migration.
+
+## Local automation with n8n
+
+The Integrations page manages tenant-scoped workflows for leads, booked and cancelled appointments, completed calls, and ready summaries. See [local n8n setup and workflow import](automation/README.md).

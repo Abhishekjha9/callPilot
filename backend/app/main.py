@@ -24,6 +24,8 @@ from .recordings import router as recording_router
 from .appointments import router as appointment_router
 from .tools import router as tool_router
 from .integrations import inbound as inbound_router, router as integration_router
+from .automations import router as automation_router, receiver as automation_receiver
+
 from .secretbox import KeyUnavailable, SecretCorrupted
 from .storage_guard import enforce_environment, is_test_environment
 from .auth import router as auth_router, require
@@ -73,6 +75,9 @@ app.include_router(appointment_router)
 app.include_router(tool_router)
 app.include_router(integration_router)
 app.include_router(inbound_router)
+app.include_router(automation_router)
+app.include_router(automation_receiver)
+
 
 
 @app.middleware("http")

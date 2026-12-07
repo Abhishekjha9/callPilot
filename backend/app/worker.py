@@ -14,7 +14,7 @@ from sqlalchemy import func, or_, select
 
 from .config import Settings
 from .database import now, open_database
-from .integrations import deliver_due
+from .integrations import deliver_due, emit
 from .tools import expire_holds
 from .lifecycle import OPEN, close_call
 from .leads import LeadDraft, save_extracted_lead
@@ -131,6 +131,10 @@ async def process_job(factory):
             if call:
                 await save_extracted_lead(db, call, result, messages)
                 await record_usage(db, call.organization_id, "summary", 1, f"summary:{call_id}", call_id=call_id)
+                await emit(db, call.organization_id, "summary.ready", {
+                    "call_id": str(call_id), "agent_id": str(call.agent_id), "outcome": result.outcome,
+                    "summary": result.summary, "follow_up_required": result.follow_up_required,
+                })
             job.status, job.error = "ready", None
         elif defer:
             job.status, job.available_at = "queued", now() + timedelta(seconds=4)

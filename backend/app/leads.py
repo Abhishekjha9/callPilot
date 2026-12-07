@@ -10,6 +10,7 @@ from sqlalchemy import func, or_, select
 
 from .dashboard import CallRow, rows, serialize
 from .database import now
+from .integrations import emit
 from .lifecycle import sessions
 from .models import Agent, Call, Lead, LeadCall
 from .auth import dashboard_required, tenant
@@ -85,6 +86,13 @@ def supported(value, text):
     return bool(term and f" {term} " in f" {normalize(text)} ")
 
 
+async def emit_captured_lead(db, call, lead):
+    await emit(db, call.organization_id, "lead.captured", {
+        "lead_id": str(lead.id), "call_id": str(call.id), "agent_id": str(call.agent_id),
+        **{key: getattr(lead, key) for key in ("name", "email", "phone", "company", "service")},
+    })
+
+
 async def save_extracted_lead(db, call, analysis, messages):
     draft = analysis.lead
     if not draft or call.status != "completed":
@@ -119,6 +127,7 @@ async def save_extracted_lead(db, call, analysis, messages):
     if not associated:
         await db.flush()
         db.add(LeadCall(organization_id=call.organization_id, call_id=call.id, lead_id=lead.id))
+        await emit_captured_lead(db, call, lead)
 
 
 @router.get("")

@@ -496,6 +496,7 @@ class Integration(Base):
     organization_id: Mapped[UUID] = tenant()
     name: Mapped[str] = mapped_column(String(80))
     kind: Mapped[str] = mapped_column(String(10), default="webhook")
+    workflow_template: Mapped[str | None] = mapped_column(String(40))
     url: Mapped[str] = mapped_column(String(500))
     events: Mapped[list[str]] = mapped_column(JSONB)
     active: Mapped[bool] = mapped_column(default=True)
@@ -531,6 +532,7 @@ class Delivery(Base):
     attempts: Mapped[int] = mapped_column(default=0)
     next_attempt_at: Mapped[datetime] = mapped_column(default=now)
     lease_id: Mapped[UUID | None]
+    workflow_receipt: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     last_status_code: Mapped[int | None] = mapped_column(SmallInteger)
     last_error: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(default=now)

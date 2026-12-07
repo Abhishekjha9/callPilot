@@ -5,10 +5,11 @@ import { api, formatDate, label, useResource } from "../lib/dashboard";
 import { json, message } from "../lib/studio";
 import { Heading, Notice } from "./dashboard";
 
-const events = ["appointment.booked", "appointment.cancelled", "appointment.rescheduled", "lead.captured", "call.ended"] as const;
+const events = ["appointment.booked", "appointment.cancelled", "appointment.rescheduled", "lead.captured", "call.ended", "summary.ready"] as const;
 
 type Integration = {
   id: string; name: string; kind: "webhook" | "n8n"; url: string; events: string[]; active: boolean;
+  workflow_template: string | null;
   inbound_enabled: boolean; auth_header: string | null; signing_secret_hint: string | null;
   inbound_secret_hint: string | null; auth_token_hint: string | null; created_at: string; updated_at: string;
 };
@@ -20,6 +21,7 @@ type Delivery = {
 };
 type DeliveryDetail = Delivery & {
   payload: Record<string, unknown>;
+  workflow_receipt: {id: string; destination: string; execution_id: string; recorded_at: string} | null;
   attempts_history: { attempt: number; status_code: number | null; outcome: string; error: string | null; duration_ms: number; created_at: string }[];
 };
 type DeliveryPage = { items: Delivery[]; total: number; page: number; page_size: number };
@@ -35,6 +37,7 @@ export function IntegrationStudio() {
   const [secrets, setSecrets] = useState<Secrets>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const endpoints = integrations.data?.filter(item => !item.workflow_template);
 
   async function run(work: () => Promise<void>) {
     setBusy(true);
@@ -79,12 +82,13 @@ export function IntegrationStudio() {
       </dl>
       <button className="secondary" onClick={() => setSecrets(undefined)}>I have stored them</button>
     </section>}
+    <WorkflowStudio items={integrations.data?.filter(item => item.workflow_template) ?? []} reload={integrations.reload} />
     <section className="dash-card">
       <h2>Endpoints</h2>
-      {!integrations.data ? <Notice error={integrations.error} retry={integrations.reload} /> : !integrations.data.length
+      {!endpoints ? <Notice error={integrations.error} retry={integrations.reload} /> : !endpoints.length
         ? <Notice>No integrations yet.</Notice> : <div className="table-scroll"><table>
           <thead><tr>{["Name", "Type", "URL", "Events", "Secrets", "Status", ""].map(name => <th key={name} scope="col">{name}</th>)}</tr></thead>
-          <tbody>{integrations.data.map(item => <tr key={item.id}>
+          <tbody>{endpoints.map(item => <tr key={item.id}>
             <td>{item.name}</td><td>{item.kind === "n8n" ? "n8n" : "Webhook"}</td><td><code>{item.url}</code></td>
             <td>{item.events.join(", ")}</td>
             <td><small className="cell-note">signing {item.signing_secret_hint ?? "missing"}</small>
@@ -124,6 +128,81 @@ export function IntegrationStudio() {
     </form>
     <Deliveries integrations={integrations.data ?? []} />
   </>;
+}
+
+type WorkflowTemplate = { id: string; name: string; event: string; destination: string };
+
+function WorkflowStudio({items, reload}: {items: Integration[]; reload: () => void}) {
+  const templates = useResource<WorkflowTemplate[]>("/workflows/templates");
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+
+  async function run(work: () => Promise<void>, result = "") {
+    setBusy(true);
+    setStatus("");
+    setError("");
+    try {
+      await work();
+      reload();
+      setStatus(result);
+    } catch (reason) {
+      setError(message(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    void run(async () => {
+      await api("/workflows", json("POST", Object.fromEntries(new FormData(form))));
+      form.reset();
+    }, "Workflow created. Download its template and publish it in local n8n before resuming delivery.");
+  }
+
+  async function download(id: string) {
+    const workflow = await api("/workflows/" + id + "/template");
+    const url = URL.createObjectURL(new Blob([JSON.stringify(workflow, null, 2)], {type:"application/json"}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "callpilot-" + id + ".json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  return <section className="dash-card studio-form">
+    <h2>Local n8n workflows</h2>
+    <p>Import and publish each template in your local n8n editor, then resume it here. Delivery history shows the verified mock destination and n8n execution ID.</p>
+    {status && <p role="status">{status}</p>}
+    {error && <p role="alert" className="dash-error">{error}</p>}
+    {items.map(item => {
+      const template = templates.data?.find(value => value.id === item.workflow_template);
+      return <div className="record-actions" key={item.id}>
+        <strong>{item.name}</strong>
+        <span>{template?.name ?? item.events.join(", ")} · {item.active ? "Active" : "Paused"}</span>
+        <button className="secondary" disabled={busy} onClick={() => void run(() => download(item.id))}>Download template</button>
+        <button className="secondary" disabled={busy} onClick={() => void run(async () => {
+          await api("/workflows/" + item.id, json("PUT", {active: !item.active}));
+        })}>{item.active ? "Pause" : "Resume"}</button>
+        <button className="secondary" disabled={busy || !item.active} onClick={() => void run(async () => {
+          await api("/integrations/" + item.id + "/test", json("POST"));
+        }, "Synthetic event queued. Check delivery history for its result.")}>Send test</button>
+      </div>;
+    })}
+    {templates.data ? <form onSubmit={create}>
+      <div className="studio-fields">
+        <label>Workflow name<input name="name" required maxLength={80} /></label>
+        <label>Template<select name="template">
+          {templates.data.map(template => <option key={template.id} value={template.id}>
+            {template.name} · {template.destination}
+          </option>)}
+        </select></label>
+      </div>
+      <button className="primary" disabled={busy} type="submit">Create workflow</button>
+    </form> : <Notice error={templates.error} retry={templates.reload} />}
+  </section>;
 }
 
 function Deliveries({ integrations }: { integrations: Integration[] }) {
@@ -191,6 +270,14 @@ function DeliveryAttempts({ id }: { id: string }) {
       Attempt {attempt.attempt}: {label(attempt.outcome)} · {attempt.status_code ? "HTTP " + attempt.status_code : attempt.error ?? "no response"}
       {" · "}{attempt.duration_ms} ms · {formatDate(attempt.created_at)}
     </li>)}</ol> : <Notice>Not attempted yet.</Notice>}
+    {source.data.workflow_receipt && <div>
+      <h3>Verified execution</h3>
+      <dl className="detail-grid">
+        <div><dt>Destination</dt><dd>{source.data.workflow_receipt.destination}</dd></div>
+        <div><dt>n8n execution</dt><dd>{source.data.workflow_receipt.execution_id}</dd></div>
+        <div><dt>Recorded</dt><dd>{formatDate(source.data.workflow_receipt.recorded_at)}</dd></div>
+      </dl>
+    </div>}
     <h3>Payload</h3>
     <pre className="payload-preview">{JSON.stringify(source.data.payload, null, 2)}</pre>
   </div>;

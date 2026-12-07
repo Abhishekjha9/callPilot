@@ -23,7 +23,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from .confirmation import classify
 from .integrations import emit
 from .database import now
-from .leads import normalize, supported
+from .leads import emit_captured_lead, normalize, supported
 from .lifecycle import OPEN, sessions
 from .models import (Appointment, AppointmentEvent, AvailabilityException, AvailabilityRule, Call, Lead, LeadCall,
                      PendingAction, SchedulingSettings, ToolExecution, Transcript)
@@ -355,8 +355,7 @@ async def capture_lead(db, call, payload: LeadInput):
         raise ToolError(422, "no_grounded_fields", "No lead details were found in the caller's words.")
     lead, changed = await upsert_lead(db, call, fields)
     if changed:
-        await emit(db, call.organization_id, "lead.captured", {"lead_id": str(lead.id), "call_id": str(call.id), "agent_id": str(call.agent_id),
-                                         **{key: getattr(lead, key) for key in ("name", "email", "phone", "company", "service")}})
+        await emit_captured_lead(db, call, lead)
     return {"lead_id": str(lead.id), "updated": changed, "fields": sorted(fields)}
 
 

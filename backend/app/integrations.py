@@ -32,9 +32,10 @@ from .lifecycle import sessions
 from .models import Delivery, DeliveryAttempt, InboundReceipt, Integration, IntegrationEvent
 from .auth import admin_required, tenant
 from .security import check_origin
+from .workflow_templates import TEMPLATES
 
 log = logging.getLogger("callpilot.integrations")
-EVENT_KINDS = ("appointment.booked", "appointment.cancelled", "appointment.rescheduled", "lead.captured", "call.ended")
+EVENT_KINDS = ("appointment.booked", "appointment.cancelled", "appointment.rescheduled", "lead.captured", "call.ended", "summary.ready")
 MAX_ATTEMPTS = 8
 BASE_DELAY = 10
 MAX_DELAY = 3600
@@ -81,7 +82,7 @@ def verify(secret: str, timestamp: str, body: bytes, signature: str, *, current:
     if abs((current or clock.time()) - stamp) > SIGNATURE_TOLERANCE:
         return "stale_timestamp"
     expected = sign(secret, stamp, body)
-    if not hmac.compare_digest(expected, signature or ""):
+    if not hmac.compare_digest(expected.encode(), (signature or "").encode()):
         return "invalid_signature"
     return None
 
@@ -99,6 +100,8 @@ async def emit(db, organization_id: UUID, kind: str, payload: dict, *, only: UUI
     if only is not None:
         query = select(Integration).where(Integration.organization_id == organization_id, Integration.id == only)
     for integration in await db.scalars(query):
+        if only is None and integration.workflow_template == "call-completed" and payload.get("status") != "completed":
+            continue
         if only is not None or kind in integration.events:
             db.add(Delivery(organization_id=organization_id, event_id=event.id, integration_id=integration.id,
                             next_attempt_at=now()))
@@ -110,6 +113,10 @@ def envelope(integration, event) -> dict:
         # n8n Webhook nodes expose top-level JSON fields directly to downstream nodes.
         return {"event": event.kind, "event_id": str(event.id), "occurred_at": event.created_at.isoformat(), **event.payload}
     return {"id": str(event.id), "type": event.kind, "created_at": event.created_at.isoformat(), "data": event.payload}
+
+
+def signed_body(integration, event) -> bytes:
+    return json.dumps(envelope(integration, event), separators=(",", ":"), default=str, sort_keys=True).encode()
 
 
 def backoff(attempt: int) -> timedelta:
@@ -147,7 +154,7 @@ async def send(client, store, integration, event, attempt) -> tuple[int | None, 
         return None, "credential_invalid", False
     if not secrets.get("signing"):
         return None, "credential_missing", False
-    body = json.dumps(envelope(integration, event), separators=(",", ":"), default=str).encode()
+    body = signed_body(integration, event)
     stamp = int(clock.time())
     headers = {
         "Content-Type": "application/json", "User-Agent": "CallPilot-Webhooks/1",
@@ -175,7 +182,7 @@ async def deliver_due(factory, store: CredentialStore | None = None, client: htt
     if not leased:
         return 0
     owned = client is None
-    client = client or httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False)
+    client = client or httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False, trust_env=False)
     try:
         for delivery_id, lease, attempt, integration, event in leased:
             started = clock.monotonic()
@@ -184,6 +191,8 @@ async def deliver_due(factory, store: CredentialStore | None = None, client: htt
                 delivery = await db.get(Delivery, delivery_id, with_for_update=True)
                 if delivery is None or delivery.lease_id != lease:
                     continue
+                if error is None and integration.workflow_template and delivery.workflow_receipt is None:
+                    error, retryable = "workflow_receipt_missing", True
                 delivery.lease_id, delivery.last_status_code, delivery.last_error = None, code, error
                 if error is None:
                     outcome, delivery.status, delivery.delivered_at = "succeeded", "succeeded", now()
@@ -202,7 +211,8 @@ async def deliver_due(factory, store: CredentialStore | None = None, client: htt
 
 # --- Dashboard API -------------------------------------------------------------------------------------------
 
-EventKind = Literal["appointment.booked", "appointment.cancelled", "appointment.rescheduled", "lead.captured", "call.ended"]
+EventKind = Literal["appointment.booked", "appointment.cancelled", "appointment.rescheduled", "lead.captured",
+                    "call.ended", "summary.ready"]
 Secret = Annotated[str, StringConstraints(strip_whitespace=True, min_length=8, max_length=500)]
 
 
@@ -239,6 +249,7 @@ class IntegrationResult(BaseModel):
     active: bool
     inbound_enabled: bool
     auth_header: str | None
+    workflow_template: str | None
     signing_secret_hint: str | None
     inbound_secret_hint: str | None
     auth_token_hint: str | None
@@ -256,6 +267,7 @@ def serialize(integration, store):
     return IntegrationResult(
         id=integration.id, name=integration.name, kind=integration.kind, url=integration.url, events=integration.events,
         active=integration.active, inbound_enabled=integration.inbound_enabled, auth_header=integration.auth_header,
+        workflow_template=integration.workflow_template,
         signing_secret_hint=hint(secrets.get("signing")), inbound_secret_hint=hint(secrets.get("inbound")),
         auth_token_hint="configured" if secrets.get("auth") else None,
         created_at=integration.created_at, updated_at=integration.updated_at)
@@ -300,6 +312,8 @@ async def update_integration(request: Request, integration_id: UUID, payload: In
     store = CredentialStore()
     async with sessions(request).begin() as db:
         integration = await get_integration(db, integration_id, tenant(request), lock=True)
+        if integration.workflow_template:
+            raise HTTPException(409, "Manage this endpoint through the workflow settings.")
         for key in ("name", "kind", "events", "active", "inbound_enabled", "auth_header"):
             setattr(integration, key, getattr(payload, key))
         integration.url, integration.updated_at = str(payload.url), now()
@@ -315,6 +329,8 @@ async def rotate(request: Request, integration_id: UUID) -> IntegrationCreated:
     signing, inbound_secret = token_urlsafe(32), token_urlsafe(32)
     async with sessions(request).begin() as db:
         integration = await get_integration(db, integration_id, tenant(request), lock=True)
+        if integration.workflow_template:
+            raise HTTPException(409, "Managed workflow credentials stay inside CallPilot.")
         store.put(integration.id, signing=signing, inbound=inbound_secret)
         integration.updated_at = now()
         return IntegrationCreated(**serialize(integration, store).model_dump(), signing_secret=signing,
@@ -325,8 +341,15 @@ async def rotate(request: Request, integration_id: UUID) -> IntegrationCreated:
 async def send_test(request: Request, integration_id: UUID):
     check_origin(request)
     async with sessions(request).begin() as db:
-        await get_integration(db, integration_id, tenant(request))
-        event = await emit(db, tenant(request), "integration.test", {"message": "CallPilot test event", "synthetic": True}, only=integration_id)
+        integration = await get_integration(db, integration_id, tenant(request))
+        if integration.workflow_template and not integration.active:
+            raise HTTPException(409, "Resume this workflow before sending a test.")
+        template = TEMPLATES.get(integration.workflow_template)
+        payload = {"message": "CallPilot test event", "synthetic": True}
+        if template and template.event == "call.ended":
+            payload["status"] = "completed"
+        event = await emit(db, tenant(request), template.event if template else "integration.test", payload,
+                           only=integration_id)
         return {"event_id": str(event.id)}
 
 
@@ -357,6 +380,7 @@ class AttemptRow(BaseModel):
 class DeliveryDetail(DeliveryRow):
     attempts_history: list[AttemptRow]
     payload: dict
+    workflow_receipt: dict | None
 
 
 class DeliveryPage(BaseModel):
@@ -404,7 +428,8 @@ async def delivery_detail(request: Request, delivery_id: UUID) -> DeliveryDetail
         attempts = await db.scalars(select(DeliveryAttempt).where(DeliveryAttempt.delivery_id == delivery_id)
                                     .order_by(DeliveryAttempt.attempt, DeliveryAttempt.created_at))
         event = await db.get(IntegrationEvent, row[0].event_id)
-        return DeliveryDetail(**delivery_row(*row).model_dump(), payload=event.payload, attempts_history=[
+        return DeliveryDetail(**delivery_row(*row).model_dump(), payload=event.payload,
+                              workflow_receipt=row[0].workflow_receipt, attempts_history=[
             AttemptRow.model_validate(a, from_attributes=True) for a in attempts])
 
 
