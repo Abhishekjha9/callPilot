@@ -344,3 +344,74 @@ class ToolExecution(Base):
     response: Mapped[dict] = mapped_column(JSONB, default=dict)
     duration_ms: Mapped[int] = mapped_column(default=0)
     created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class Integration(Base):
+    """An outbound webhook or n8n endpoint. Its secrets live in the credential store, never in this table."""
+    __tablename__ = "integrations"
+    __table_args__ = (CheckConstraint("kind IN ('webhook','n8n')", name="ck_integrations_kind"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(80))
+    kind: Mapped[str] = mapped_column(String(10), default="webhook")
+    url: Mapped[str] = mapped_column(String(500))
+    events: Mapped[list[str]] = mapped_column(JSONB)
+    active: Mapped[bool] = mapped_column(default=True)
+    inbound_enabled: Mapped[bool] = mapped_column(default=False)
+    auth_header: Mapped[str | None] = mapped_column(String(60))
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    updated_at: Mapped[datetime] = mapped_column(default=now, onupdate=now)
+
+
+class IntegrationEvent(Base):
+    """Transactional outbox: written in the same transaction as the change it describes."""
+    __tablename__ = "integration_events"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    kind: Mapped[str] = mapped_column(String(60))
+    payload: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(default=now, index=True)
+
+
+class Delivery(Base):
+    __tablename__ = "deliveries"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending','delivering','succeeded','dead') AND attempts >= 0",
+                        name="ck_deliveries_status"),
+        UniqueConstraint("event_id", "integration_id"),
+        Index("ix_deliveries_due", "status", "next_attempt_at"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    event_id: Mapped[UUID] = mapped_column(ForeignKey("integration_events.id", ondelete="CASCADE"))
+    integration_id: Mapped[UUID] = mapped_column(ForeignKey("integrations.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(12), default="pending")
+    attempts: Mapped[int] = mapped_column(default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(default=now)
+    lease_id: Mapped[UUID | None]
+    last_status_code: Mapped[int | None] = mapped_column(SmallInteger)
+    last_error: Mapped[str | None] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    delivered_at: Mapped[datetime | None]
+
+
+class DeliveryAttempt(Base):
+    __tablename__ = "delivery_attempts"
+    __table_args__ = (CheckConstraint("outcome IN ('succeeded','retry','dead')", name="ck_delivery_attempts_outcome"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    delivery_id: Mapped[UUID] = mapped_column(ForeignKey("deliveries.id", ondelete="CASCADE"), index=True)
+    attempt: Mapped[int]
+    status_code: Mapped[int | None] = mapped_column(SmallInteger)
+    outcome: Mapped[str] = mapped_column(String(10))
+    error: Mapped[str | None] = mapped_column(String(300))
+    duration_ms: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class InboundReceipt(Base):
+    """Replay protection for inbound webhooks: one row per (integration, sender event id)."""
+    __tablename__ = "inbound_receipts"
+    __table_args__ = (UniqueConstraint("integration_id", "event_id"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    integration_id: Mapped[UUID] = mapped_column(ForeignKey("integrations.id", ondelete="CASCADE"))
+    event_id: Mapped[str] = mapped_column(String(120))
+    signed_at: Mapped[datetime]
+    payload: Mapped[dict] = mapped_column(JSONB)
+    received_at: Mapped[datetime] = mapped_column(default=now)

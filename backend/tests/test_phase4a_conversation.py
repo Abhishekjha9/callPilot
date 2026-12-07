@@ -19,7 +19,7 @@ from backend.app.main import app
 from backend.tests.support import reset_test_database
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "voice-agent"))
-from toolkit import PREFIX, Scheduler, ToolSession  # noqa: E402
+from toolkit import Scheduler, ToolSession  # noqa: E402
 
 
 class Playback:
@@ -103,13 +103,14 @@ class ConversationTests(unittest.TestCase):
             "hmm maybe",
             "Yes, that's correct.",
         ])
-        self.assertEqual((turns[0].notes, turns[0].speak), ([], None))
-        self.assertIn("9:00 AM, 9:30 AM", turns[1].notes[0])
+        self.assertIsNone(turns[0].speak)
+        self.assertIn("I have 9:00 AM, 9:30 AM or 10:00 AM free", turns[1].speak)
         self.assertTrue(turns[2].speak.startswith("Just to confirm, I can book a 30-minute appointment on"))
         self.assertIn(f"{self.tomorrow} at 10:30 AM", turns[2].speak)
         self.assertIn("for Maya Chen", turns[2].speak)
         self.assertTrue(turns[3].speak.startswith("Sorry, I need a clear yes or no."))
-        self.assertIn("BOOKING CONFIRMED", turns[4].notes[0])
+        self.assertTrue(turns[4].speak.startswith("You're booked: a 30-minute appointment on"))
+        self.assertIsNone(turns[4].present)
         listed = self.client.get("/api/appointments?scope=upcoming").json()["items"]
         self.assertEqual([(a["caller_name"], a["call_id"]) for a in listed], [("Maya Chen", self.call_id)])
 
@@ -121,7 +122,7 @@ class ConversationTests(unittest.TestCase):
         ])
         self.assertIn("2:00 PM", turns[0].speak)
         self.assertIn("3:00 PM", turns[1].speak)  # an unclear reply that names a new time becomes a new proposal
-        self.assertTrue(turns[2].notes[0].startswith(PREFIX + " The caller declined"))
+        self.assertTrue(turns[2].speak.startswith("No problem, I haven't booked that."))
         booked = [a for a in self.client.get("/api/appointments?scope=all").json()["items"] if a["call_id"] == self.call_id]
         self.assertEqual(booked, [])
         actions = self.client.get(f"/api/calls/{self.call_id}/tools").json()["actions"]
@@ -133,4 +134,4 @@ class ConversationTests(unittest.TestCase):
             session.token, session.tools = "x" * 43, {"check_availability", "propose_appointment"}
             return await Scheduler(session).handle("Any openings tomorrow?", "item_offline")
         failed = asyncio.run(offline())
-        self.assertIn("nothing was checked or booked", failed.notes[0])
+        self.assertIn("nothing has been booked", failed.speak)

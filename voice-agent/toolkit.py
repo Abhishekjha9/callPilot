@@ -2,7 +2,8 @@
 
 The language model never calls tools or decides outcomes. For each caller turn this module parses a deterministic
 intent, asks the backend to act through authenticated, rate-limited, idempotent endpoints, and returns either
-system notes for the model to phrase or an exact read-back sentence to speak. Bookings need the backend's
+exact sentences to speak. The model never phrases scheduling results: a local 3B model was observed inventing
+times and omitting confirmations when asked to. Bookings need the backend's
 read-back to finish playing, then an explicit "yes" that the backend itself classifies. Every request has a tight
 timeout; any failure yields a note that nothing was booked, so the conversation always continues.
 """
@@ -22,29 +23,32 @@ from intents import parse
 log = logging.getLogger("callpilot.tools")
 REQUEST_TIMEOUT = 2.5
 TURN_BUDGET = 4.0
-PREFIX = "SCHEDULING SYSTEM:"
-UNAVAILABLE = (f"{PREFIX} The scheduling system did not respond, so nothing was checked or booked. Do not claim any "
-               "booking. Offer to have the team follow up, or to try again in a moment.")
+UNAVAILABLE = ("Sorry, I can't reach our scheduling system right now, so nothing has been booked. "
+               "I can have the team follow up with you, or we can try again in a moment.")
 OUTCOMES = {
-    "declined": f"{PREFIX} The caller declined that time, so nothing was booked. Ask which other day or time they prefer.",
-    "expired": f"{PREFIX} The proposal expired before it was confirmed, so nothing was booked. Offer to check availability again.",
-    "unavailable": f"{PREFIX} That time was just taken, so nothing was booked. Apologize and offer to find another time.",
-    "unclear_limit": f"{PREFIX} The answer stayed unclear, so nothing was booked. Offer to start over with a day and time.",
-    "action_closed": f"{PREFIX} That proposal is no longer open, so nothing new was booked. Offer to check availability again.",
+    "declined": "No problem, I haven't booked that. Which other day or time would suit you?",
+    "expired": "That time is no longer held, so nothing was booked. Shall I check availability again?",
+    "unavailable": "Sorry, that time was just taken, so nothing was booked. Would you like me to find another time?",
+    "unclear_limit": "I haven't booked anything. Let's start again: which day and time would you like?",
+    "action_closed": "That proposal is no longer open, so nothing new was booked. Shall I check availability again?",
 }
 INSTRUCTIONS = (
-    "You can help callers book appointments. A separate scheduling system checks availability and makes bookings; "
-    f"its results appear in notes that start with '{PREFIX}'. Only offer times listed in those notes, at most three "
-    "at a time. Never say an appointment is booked, reserved, or confirmed unless a note says BOOKING CONFIRMED. "
-    "To book, ask for the caller's name and their preferred day and time. Never ask for payment details or passwords."
+    "You can help callers book appointments. A separate scheduling system checks availability and makes bookings, "
+    "and its messages are spoken to the caller directly. Never state available times, and never say an appointment "
+    "is booked, reserved, or confirmed yourself: when the caller wants an appointment, ask which day and time they "
+    "would like and their name. Never ask for payment details or passwords."
 )
 
 
 @dataclass
 class Turn:
-    notes: list[str] = field(default_factory=list)
-    speak: str | None = None
+    """Exact sentences to speak (never paraphrased by the model), and a proposal to mark presented after playout."""
+    lines: list[str] = field(default_factory=list)
     present: str | None = None
+
+    @property
+    def speak(self) -> str | None:
+        return " ".join(self.lines) or None
 
 
 def idempotency_key(kind: str, message_id: str | None) -> str:
@@ -54,6 +58,10 @@ def idempotency_key(kind: str, message_id: str | None) -> str:
 
 def spoken_day(day: date) -> str:
     return f"{day:%A}, {day:%B} {day.day}"
+
+
+def spoken_list(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " or " + items[-1]
 
 
 class ToolSession:
@@ -138,7 +146,7 @@ class Scheduler:
         evidence = " ".join(self.caller_words[-8:])[-2000:]
         intent = parse(text, self.today())
         self.contact.update(intent.contact)
-        notes: list[str] = []
+        lines: list[str] = []
 
         if self.pending:
             if self.presenting and not self.presenting.done():
@@ -147,22 +155,21 @@ class Scheduler:
                 except TimeoutError:
                     pass
             if not self.pending["presented"]:
-                return Turn(speak=self.pending["read_back"], present=self.pending["action_id"])
+                return Turn([self.pending["read_back"]], present=self.pending["action_id"])
             status, body = await self.session.post("/tools/confirm_appointment", idempotency_key("confirm", message_id), {
                 "action_id": self.pending["action_id"], "utterance": text[:500], "event_id": message_id})
             result = body.get("result") if status == 200 else body.get("code")
             if result == "confirmed":
                 self.pending = None
-                return Turn([f"{PREFIX} BOOKING CONFIRMED: {body['summary']}. Tell the caller it is booked and ask if "
-                             "they need anything else."])
+                return Turn([f"You're booked: {body['summary']}. Is there anything else I can help with?"])
             if result == "ambiguous" and not (intent.at or intent.day):
-                return Turn(speak=body["read_back"])
+                return Turn([body["read_back"]])
             if result in OUTCOMES or result == "ambiguous":
                 self.pending = None  # a new day or time in an unclear reply replaces the proposal below
                 if result != "ambiguous":
-                    notes.append(OUTCOMES[result])
+                    lines.append(OUTCOMES[result])
                 if not (intent.at or intent.day):
-                    return Turn(notes)
+                    return Turn(lines or [OUTCOMES["unclear_limit"]])
             else:
                 return Turn([UNAVAILABLE])
 
@@ -179,31 +186,35 @@ class Scheduler:
             self.last_day = day
             if status == 200:
                 self.pending = {"action_id": body["action_id"], "read_back": body["read_back"], "presented": False}
-                return Turn(notes, speak=body["read_back"], present=body["action_id"])
+                return Turn([*lines, body["read_back"]], present=body["action_id"])
             if body.get("code") == "slot_unavailable":
-                times = ", ".join(slot["label"] for slot in body.get("alternatives", [])[:6]) or "none"
-                notes.append(f"{PREFIX} That time on {spoken_day(day)} is not available. Free times that day: {times}.")
+                times = [slot["label"] for slot in body.get("alternatives", [])[:3]]
+                lines.append(f"Sorry, that time on {spoken_day(day)} isn't available. "
+                             + (f"I could do {spoken_list(times)}. Which works best?" if times
+                                else "There are no other free times that day. Would another day work?"))
             elif body.get("code") in {"nonexistent_local_time", "invalid_input", "date_out_of_range"}:
-                notes.append(f"{PREFIX} That date or time cannot be booked. Ask for another day or time.")
+                lines.append("Sorry, I can't book that date or time. Could you suggest another day or time?")
             else:
-                notes.append(UNAVAILABLE)
-            return Turn(notes)
+                lines.append(UNAVAILABLE)
+            return Turn(lines)
 
         if day and "check_availability" in self.tools and engaged:
             status, body = await self.session.post("/tools/check_availability", idempotency_key("availability", message_id),
                                                    {"date": day.isoformat()})
             self.last_day = day
             if status == 200 and body.get("slots"):
-                times = ", ".join(slot["label"] for slot in body["slots"])
-                notes.append(f"{PREFIX} Free {body['duration_minutes']}-minute times on {spoken_day(day)} "
-                             f"({body['timezone'].replace('_', ' ')} time): {times}. Offer up to three and ask which they prefer.")
+                times = [slot["label"] for slot in body["slots"][:3]]
+                lines.append(f"On {spoken_day(day)} I have {spoken_list(times)} free, "
+                             f"{body['timezone'].replace('_', ' ')} time. Which would you prefer?")
             elif status == 200:
-                later = ", ".join(spoken_day(date.fromisoformat(d)) for d in body.get("next_available_dates", [])) or "none soon"
-                notes.append(f"{PREFIX} There are no free times on {spoken_day(day)}. Next days with availability: {later}.")
+                later = [spoken_day(date.fromisoformat(d)) for d in body.get("next_available_dates", [])[:3]]
+                lines.append(f"Sorry, there are no free times on {spoken_day(day)}. "
+                             + (f"The next days with openings are {spoken_list(later)}." if later
+                                else "I don't see openings soon; I can have the team follow up."))
             elif body.get("code") == "date_out_of_range":
-                notes.append(f"{PREFIX} {spoken_day(day)} is outside the booking window. Ask for a nearer date.")
+                lines.append(f"Sorry, {spoken_day(day)} is outside our booking window. Could you pick a nearer date?")
             else:
-                notes.append(UNAVAILABLE)
+                lines.append(UNAVAILABLE)
         elif intent.scheduling and "check_availability" in self.tools:
-            notes.append(f"{PREFIX} The caller wants to schedule. Ask which day suits them.")
-        return Turn(notes)
+            lines.append("Sure, I can help with that. Which day works best for you?")
+        return Turn(lines)

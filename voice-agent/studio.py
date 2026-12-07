@@ -69,10 +69,9 @@ class StudioAgent(Agent):
         notes = []
         if self.scheduler:
             turn = await self.scheduler.handle(question, new_message.id)
-            notes = turn.notes
             if turn.speak:
-                # Speak the backend's exact read-back instead of a model paraphrase, keeping the caller's words
-                # in the conversation history. Confirmation is only possible after this playback completes.
+                # Scheduling results are spoken verbatim, never paraphrased by the model, and the caller's words
+                # stay in the conversation history. Confirmation is only possible after a read-back plays in full.
                 context = self.chat_ctx.copy()
                 context.add_message(role="user", content=question)
                 updated = self.update_chat_ctx(context)

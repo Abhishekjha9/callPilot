@@ -83,3 +83,6 @@
 .event-list { display:grid; gap:8px; padding-left:1.2rem; list-style:decimal; font-size:14px; }
 .dash-pill[data-status="confirmed"] { color: #91edc0; background: #1d3932; }
 .dash-pill:is([data-status="cancelled"], [data-status="declined"], [data-status="expired"]) { color: #ffb0be; background: #442736; }
+.secret-card { border-color: #7958e3; }
+.secret-card code, .dash-main td code { overflow-wrap: anywhere; white-space: normal; font-size: 12px; }
+.payload-preview { background:#1f2233; border-radius:8px; padding:10px; font-size:12px; overflow:auto; max-height:260px; white-space:pre-wrap; }

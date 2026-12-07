@@ -27,6 +27,10 @@ async def close_call(db, call, status, reason, ended=None):
     call.ended_at = max(ended or now(), call.started_at or call.created_at)
     call.duration_seconds = int((call.ended_at - call.started_at).total_seconds()) if call.started_at else 0
     call.status, call.disconnect_reason = status, reason
+    from .integrations import emit  # deferred: integrations imports this module
+    await emit(db, "call.ended", {"call_id": str(call.id), "agent_id": str(call.agent_id), "status": status,
+                                  "reason": reason, "duration_seconds": call.duration_seconds,
+                                  "ended_at": call.ended_at.isoformat()})
     await db.execute(insert(SummaryJob).values(
         call_id=call.id, available_at=now() + timedelta(seconds=8)
     ).on_conflict_do_nothing())

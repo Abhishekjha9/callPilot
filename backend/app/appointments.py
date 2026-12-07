@@ -13,6 +13,7 @@ from .lifecycle import sessions
 from .models import (Agent, Appointment, AppointmentEvent, AvailabilityException, AvailabilityRule, Call,
                      PendingAction, SchedulingSettings, ToolExecution)
 from . import scheduling
+from .integrations import emit
 from .security import check_origin, dashboard_required
 from .tools import appointment_payload, free_slots, load_settings, slot_view, ToolError
 
@@ -243,7 +244,6 @@ class CancelInput(BaseModel):
 @router.post("/appointments/{appointment_id}/cancel")
 async def cancel(request: Request, appointment_id: UUID, payload: CancelInput) -> AppointmentDetail:
     check_origin(request)
-    from .integrations import emit
     async with sessions(request).begin() as db:
         appointment = await db.get(Appointment, appointment_id, with_for_update=True)
         if appointment is None:
@@ -273,7 +273,6 @@ async def reschedule(request: Request, appointment_id: UUID, payload: Reschedule
                      ) -> AppointmentDetail:
     """Move a confirmed appointment: the original becomes 'rescheduled' and links to its replacement."""
     check_origin(request)
-    from .integrations import emit
     key = f"reschedule:{idempotency_key or uuid4().hex}"
     async with sessions(request).begin() as db:
         existing = await db.scalar(select(Appointment).where(Appointment.idempotency_key == key))

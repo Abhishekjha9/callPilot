@@ -21,6 +21,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from .confirmation import classify
+from .integrations import emit
 from .database import now
 from .leads import normalize, supported
 from .lifecycle import OPEN, sessions
@@ -304,6 +305,7 @@ async def confirm_appointment(db, call, payload: ConfirmInput, tools):
     db.add(AppointmentEvent(appointment_id=appointment.id, kind="booked", actor="voice_agent",
                             detail={"call_id": str(call.id), "action_id": str(action.id)}))
     action.status, action.resolved_at, action.appointment_id = "confirmed", now(), appointment.id
+    await emit(db, "appointment.booked", appointment_payload(appointment))
     return {"result": "confirmed", "appointment_id": str(appointment.id), "summary": action.summary}
 
 
@@ -322,6 +324,9 @@ async def capture_lead(db, call, payload: LeadInput):
     if not fields:
         raise ToolError(422, "no_grounded_fields", "No lead details were found in the caller's words.")
     lead, changed = await upsert_lead(db, call, fields)
+    if changed:
+        await emit(db, "lead.captured", {"lead_id": str(lead.id), "call_id": str(call.id), "agent_id": str(call.agent_id),
+                                         **{key: getattr(lead, key) for key in ("name", "email", "phone", "company", "service")}})
     return {"lead_id": str(lead.id), "updated": changed, "fields": sorted(fields)}
 
 

@@ -20,6 +20,7 @@ from .models import ALEX_ID, Agent, Call, Recording
 from .recordings import router as recording_router
 from .appointments import router as appointment_router
 from .tools import router as tool_router
+from .integrations import inbound as inbound_router, router as integration_router
 from .security import ORIGIN, check_origin, dashboard_required, digest
 
 AGENT_NAME = "callpilot-alex"
@@ -53,6 +54,8 @@ app.include_router(knowledge_router)
 app.include_router(lead_router)
 app.include_router(appointment_router)
 app.include_router(tool_router)
+app.include_router(integration_router)
+app.include_router(inbound_router)
 
 
 @app.middleware("http")

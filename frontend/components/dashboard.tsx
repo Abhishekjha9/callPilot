@@ -10,7 +10,7 @@ const links = [
   ["/dashboard", "Overview"], ["/dashboard/calls", "Calls"],
   ["/dashboard/analytics", "Analytics"], ["/dashboard/agents", "Agents"],
   ["/dashboard/knowledge", "Knowledge"], ["/dashboard/leads", "Leads"], ["/dashboard/appointments", "Appointments"],
-  ["/dashboard/settings", "Settings"],
+  ["/dashboard/integrations", "Integrations"], ["/dashboard/settings", "Settings"],
 ];
 
 export function DashboardShell({ children }: { children: ReactNode }) {

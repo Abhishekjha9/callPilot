@@ -14,6 +14,7 @@ from sqlalchemy import and_, func, or_, select
 
 from .config import Settings
 from .database import now, open_database
+from .integrations import deliver_due
 from .lifecycle import OPEN, close_call
 from .leads import LeadDraft, save_extracted_lead
 from .models import Call, Recording, Summary, SummaryJob, Transcript
@@ -224,6 +225,8 @@ async def run():
                 group.create_task(repeat(lambda: process_job(factory), 2))
                 group.create_task(repeat(lambda: reconcile(factory, livekit), 4))
                 group.create_task(repeat(lambda: maintain_recordings(factory, sweep=True), 30))
+                # Webhook delivery is network I/O only and never waits on live calls or the local model.
+                group.create_task(repeat(lambda: deliver_due(factory), 2))
     finally:
         await engine.dispose()
 
