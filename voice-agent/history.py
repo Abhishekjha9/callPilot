@@ -20,6 +20,7 @@ class CallHistory:
         self.terminal = None
         self.caller_left = None
         self.ready = False
+        self.sip = ctx.room.name.startswith("callpilot-sip-")
         if self.task:
             ctx.room.on("participant_disconnected", self.disconnected)
             ctx.add_shutdown_callback(self.shutdown)
@@ -53,7 +54,7 @@ class CallHistory:
             reason = event.reason.value
             self.terminal = (
                 "failed" if reason == "error" or not self.ready else
-                "completed" if reason == "participant_disconnected" and self.caller_left == "client_initiated" else
+                "completed" if reason == "participant_disconnected" and (self.caller_left == "client_initiated" or (self.sip and self.caller_left)) else
                 "interrupted",
                 self.caller_left or reason,
                 event.created_at,
@@ -62,7 +63,7 @@ class CallHistory:
     async def shutdown(self):
         self.ctx.room.off("participant_disconnected", self.disconnected)
         status, reason, stamp = self.terminal or (
-            "completed" if self.ready and self.caller_left == "client_initiated" else
+            "completed" if self.ready and (self.caller_left == "client_initiated" or (self.sip and self.caller_left)) else
             "interrupted" if self.ready else "failed",
             self.caller_left or "worker_shutdown", None,
         )

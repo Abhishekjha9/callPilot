@@ -22,6 +22,8 @@ def sessions(request: Request):
 
 
 def outbound_metadata(call):
+    if call and call.livekit_room_name.startswith("callpilot-sip-"):
+        return {"sip_outbound": True}
     return {"mock_outbound": True, "mock_extension": call.mock_number} if call and call.mock_outbound else {}
 
 

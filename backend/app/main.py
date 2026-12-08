@@ -30,6 +30,7 @@ from .security import ORIGIN, check_origin
 from .call_sessions import AGENT_NAME, admit, room_token, save_call
 from .telephony import router as telephony_router
 from .outbound import router as outbound_router
+from .sip_outbound import router as sip_router
 
 
 @asynccontextmanager
@@ -76,6 +77,7 @@ app.include_router(automation_router)
 app.include_router(automation_receiver)
 app.include_router(telephony_router)
 app.include_router(outbound_router)
+app.include_router(sip_router)
 
 
 

@@ -69,6 +69,7 @@ export type Call = {
   status: string;
   disconnect_reason: string | null;
   mock_outbound: boolean;
+  sip_outbound: boolean;
   mock_number?: string | null;
   recording_status: string;
   recording_consent: "granted" | "declined" | "undecided";

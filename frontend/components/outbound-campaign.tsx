@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { api, label, useResource } from "../lib/dashboard";
 import { json, message, type Agent } from "../lib/studio";
 import { CallStudio } from "./call-studio";
@@ -36,6 +36,7 @@ export function OutboundCampaignPanel({ agents }: { agents: Agent[] }) {
   const source = useResource<Campaign>(path, 1500);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [sip, setSip] = useState(false);
   const availableAgents = agents.filter(agent => agent.active && !agent.archived_at);
   const campaign = source.data;
 
@@ -82,8 +83,15 @@ export function OutboundCampaignPanel({ agents }: { agents: Agent[] }) {
       <h2>Outbound campaign</h2>
       <span className="dash-pill" role="status">{statusLabel(campaign.status)} · {queued} in queue</span>
     </div>
-    <p className="scope-note">Simulated calls only. Use four-digit mock extensions. Browser voice calls require someone to join as the recipient.</p>
+    <label>Calling mode <select value={sip ? "sip" : "local"} onChange={event => setSip(event.target.value === "sip")}>
+      <option value="local">Mock / Browser Test</option><option value="sip">SIP test · real call</option>
+    </select></label>
+    <p className="scope-note">{sip
+      ? "A SIP test uses the next queue slot and calls only the server-configured test mobile."
+      : "Use four-digit mock extensions. Browser Test requires someone to join as the recipient."}</p>
     {error && <p className="dash-error" role="alert">{error}</p>}
+    {sip ? <SipControls agents={availableAgents} contact={campaign.contacts.find(row => row.status === "queued")}
+      reload={source.reload} blocked={settingsLocked} /> : <>
     <form className="studio-form" onSubmit={start} key={campaign.agent_id + ":" + campaign.mode + ":" + campaign.max_attempts}>
       <div className="studio-fields">
         <label>Calling agent<select name="agent_id" required disabled={settingsLocked} defaultValue={campaign.agent_id ?? ""}>
@@ -111,6 +119,7 @@ export function OutboundCampaignPanel({ agents }: { agents: Agent[] }) {
       </div>
     </form>
     {joinable && <CallStudio key={active.id} target={voiceAgent} embedded outboundContact={active.id} />}
+    </>}
     <form className="studio-form" onSubmit={add}>
       <h3>Mock contacts</h3>
       <div className="studio-fields">
@@ -129,7 +138,7 @@ export function OutboundCampaignPanel({ agents }: { agents: Agent[] }) {
       <tbody>{campaign.contacts.map(contact => <tr key={contact.id}>
         <td>{contact.extension}</td><td>{contact.name || "—"}</td><td>{scenarios[contact.scenario]}</td>
         <td>{states[contact.status] ?? statusLabel(contact.status)}</td><td>{contact.attempts}</td>
-        <td>{contact.call_id ? <Link href={"/dashboard/calls/" + contact.call_id}>View simulated call</Link> : "—"}</td>
+        <td>{contact.call_id ? <Link href={"/dashboard/calls/" + contact.call_id}>View call</Link> : "—"}</td>
         <td><button className="secondary" disabled={busy || active?.id === contact.id}
           aria-label={"Remove mock extension " + contact.extension} onClick={() => void run("/contacts/" + contact.id, "DELETE")}>
           Remove
@@ -137,4 +146,80 @@ export function OutboundCampaignPanel({ agents }: { agents: Agent[] }) {
       </tr>)}</tbody>
     </table></div> : <Notice>Add a mock extension to queue your first simulated call.</Notice>}
   </section>;
+}
+
+
+type SipCall = { call_id: string; status: string; reason?: string };
+
+function SipControls({ agents, contact, reload, blocked }: {
+  agents: Agent[]; contact?: Contact; reload: () => void; blocked: boolean;
+}) {
+  const readiness = useResource<{ready:boolean; message:string}>("/outbound/sip/readiness");
+  const latest = useResource<SipCall | null>("/outbound/sip/current", 1500);
+  const [accepted, setAccepted] = useState<SipCall>();
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const requestId = useRef<string | undefined>(undefined);
+  const current = (latest.data?.call_id === accepted?.call_id ? latest.data : accepted) ?? latest.data;
+  const open = current && ["dialing", "ringing", "answered"].includes(current.status);
+
+  async function dial(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!contact || !confirmed || busy || !readiness.data?.ready || open) return;
+    requestId.current ??= crypto.randomUUID();
+    const fields = new FormData(event.currentTarget);
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api<SipCall>("/outbound/sip/start", json("POST", {
+        contact_id: contact.id, agent_id: fields.get("agent_id"),
+        request_id: requestId.current, confirm_real_call: true,
+      }));
+      setAccepted(result);
+      setConfirmed(false);
+      requestId.current = undefined;
+      latest.reload();
+      reload();
+    } catch (reason) {
+      setError(message(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function hangup(id: string) {
+    setBusy(true);
+    setError("");
+    try {
+      setAccepted(await api<SipCall>("/outbound/sip/calls/" + id + "/hangup", json("POST")));
+      latest.reload();
+      reload();
+    } catch (reason) {
+      setError(message(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <form className="studio-form" onSubmit={dial}>
+    <p role="status">{readiness.data?.message ?? readiness.error ?? "Checking local SIP readiness…"}</p>
+    {error && <p className="dash-error" role="alert">{error}</p>}
+    <label>SIP calling agent<select name="agent_id" required>
+      {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+    </select></label>
+    {blocked && <p>Stop or finish the local campaign before starting a SIP test.</p>}
+    <p>{contact ? "Next queue slot: " + contact.extension : "Add a mock extension to reserve a queue slot."}</p>
+    <label className="studio-checkbox"><input type="checkbox" checked={confirmed}
+      onChange={event => setConfirmed(event.target.checked)} /> Place one real call to my configured test mobile</label>
+    <div className="record-actions">
+      <button className="primary" disabled={busy || blocked || !confirmed || !contact || !agents.length || !readiness.data?.ready || Boolean(open)}>
+        Start Calling
+      </button>
+      {open && <button type="button" className="danger" disabled={busy} onClick={() => void hangup(current.call_id)}>Hang up</button>}
+      <button type="button" className="secondary" onClick={readiness.reload}>Check SIP readiness</button>
+    </div>
+    {current && <p role="status">SIP test {statusLabel(current.status)} · <Link href={"/dashboard/calls/" + current.call_id}>Call details</Link>
+      {current.reason && " · " + label(current.reason.replace(/^sip_/, ""))}</p>}
+  </form>;
 }

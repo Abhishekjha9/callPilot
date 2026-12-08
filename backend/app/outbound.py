@@ -120,6 +120,11 @@ async def start(request: Request, payload: CampaignInput):
     org = tenant(request)
     async with sessions(request).begin() as db:
         campaign = await lock_campaign(db, org)
+        active = await active_contact(db, org)
+        if active and active.call_id:
+            call = await get_room_call(db, active)
+            if call.livekit_room_name.startswith("callpilot-sip-"):
+                raise HTTPException(409, "Finish the SIP test before starting a simulated campaign.")
         if campaign.state == "running":
             return await view(db, org)
         if campaign.state != "paused":
@@ -167,6 +172,8 @@ async def stop(request: Request):
         active = await active_contact(db, org)
         if active and active.call_id and active.state == "in_progress":
             call = await get_room_call(db, active)
+            if call.livekit_room_name.startswith("callpilot-sip-"):
+                raise HTTPException(409, "Use Hang up in SIP mode.")
             if call.status in OPEN:
                 await close_call(db, call, "interrupted", "mock_campaign_stopped")
                 room = call.livekit_room_name
@@ -221,6 +228,8 @@ async def hangup(request: Request, call_id: UUID, failed: bool = False):
                 raise HTTPException(404, "Simulated outbound call not found.")
             return {"status": call.status}
         call = await get_room_call(db, contact)
+        if call.livekit_room_name.startswith("callpilot-sip-"):
+            raise HTTPException(404, "Simulated outbound call not found.")
         if call.status in OPEN:
             terminal = "failed" if failed else "completed" if call.started_at else "interrupted"
             await close_call(db, call, terminal, "mock_outbound_hangup")

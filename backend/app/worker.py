@@ -17,6 +17,7 @@ from .database import now, open_database
 from .integrations import deliver_due, emit
 from .tools import expire_holds
 from .outbound import process_outbound
+from .sip_outbound import PREFIX, reconcile_sip
 from .lifecycle import OPEN, close_call, outbound_metadata
 from .leads import LeadDraft, save_extracted_lead
 from .organizations import record_usage
@@ -148,7 +149,7 @@ async def process_job(factory):
 
 async def reconcile(factory, livekit):
     async with factory() as db:
-        candidates = list(await db.scalars(select(Call).where(Call.status.in_(OPEN))))
+        candidates = list(await db.scalars(select(Call).where(Call.status.in_(OPEN), ~Call.livekit_room_name.startswith(PREFIX))))
     if not candidates:
         return
     room_list = await livekit.room.list_rooms(api.ListRoomsRequest(names=[c.livekit_room_name for c in candidates]))
@@ -217,6 +218,7 @@ async def run():
                 group.create_task(repeat(lambda: deliver_due(factory), 2))
                 group.create_task(repeat(lambda: expire_holds(factory), 15))
                 group.create_task(repeat(lambda: process_outbound(factory), 2))
+                group.create_task(repeat(lambda: reconcile_sip(factory, livekit), 2))
                 log.info("Background worker ready")
     finally:
         await engine.dispose()

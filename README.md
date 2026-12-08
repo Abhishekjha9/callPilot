@@ -256,3 +256,5 @@ Sign in to the [dashboard](http://localhost:3000/dashboard), choose a calling ag
 Run the existing background worker to advance the queue. Pause holds queued work and allows an active call to finish. Stop cancels pending contacts and interrupts an active simulated call. The attempt limit includes the initial attempt. Repeatedly starting a campaign or adding the same extension keeps completed results and retry counts. To run another campaign, add fresh mock extensions.
 
 The migration adds campaign and contact tables without changing existing call records. Apply it to each local database you intend to use, including an existing interview demo database. Simulated outbound calls are labeled in call history. Outbound call events are limited to loopback integrations.
+
+For the opt-in real-phone test, see [manual Vobiz SIP setup](SIP.md).

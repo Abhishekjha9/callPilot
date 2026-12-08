@@ -38,6 +38,7 @@ class CallRow(BaseModel):
     status: Status
     disconnect_reason: str | None
     mock_outbound: bool = False
+    sip_outbound: bool = False
     mock_number: str | None = None
     recording_status: str
     recording_consent: str
@@ -120,7 +121,7 @@ def serialize(row):
         agent_description=(call.agent_snapshot or {}).get("description", agent.description),
         started_at=call.started_at, ended_at=call.ended_at, created_at=call.created_at,
         duration_seconds=call.duration_seconds, status=call.status,
-        disconnect_reason=call.disconnect_reason, mock_outbound=call.mock_outbound, mock_number=call.mock_number, recording_status=call.recording_status, recording_consent=call.recording_consent,
+        disconnect_reason=call.disconnect_reason, mock_outbound=call.mock_outbound, sip_outbound=call.livekit_room_name.startswith("callpilot-sip-"), mock_number=call.mock_number, recording_status=call.recording_status, recording_consent=call.recording_consent,
         recording_stopped_at=call.recording_stopped_at, summary_status=summary_status,
         recording_file_available=file_available(call.recording_status, storage_path),
         recording_unavailable_reason=unavailable_reason if call.recording_status == "unavailable" else None,
