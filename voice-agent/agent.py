@@ -7,12 +7,10 @@ from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, Se
 from livekit.plugins import silero
 
 from config import PIPER_MODEL, validate_livekit
+from backend.app.inference import Inference
 from history import CallHistory
 from studio import Studio, StudioAgent, voice_path
 from toolkit import Scheduler, ToolSession
-from providers.ollama import LLM_CONNECT_OPTIONS, create_llm, verify_ollama
-from providers.piper import PiperTTS
-from providers.whisper import WhisperSTT
 
 def max_concurrent_calls() -> int:
     try:
@@ -39,10 +37,28 @@ server = AgentServer(num_idle_processes=max_concurrent_calls(), initialize_proce
 logger = logging.getLogger("callpilot")
 
 
+def local_speech_models():
+    from providers.piper import PiperTTS
+    from providers.whisper import WhisperSTT
+
+    return WhisperSTT(), PiperTTS()
+
+
+def validate_inference(inference):
+    if inference.mode == "cloud":
+        inference.require_cloud_keys()
+        from providers import cloud  # noqa: F401 - verify the deployment has the plugin
+    else:
+        from providers.ollama import verify_ollama
+
+        verify_ollama()
+        local_speech_models()
+
+
 def prewarm(process: JobProcess):
     process.userdata["vad"] = silero.VAD.load(min_silence_duration=0.55)
-    process.userdata["stt"] = WhisperSTT()
-    process.userdata["tts"] = PiperTTS()
+    if Inference.from_env().mode == "local":
+        process.userdata["stt"], process.userdata["tts"] = local_speech_models()
 
 
 server.setup_fnc = prewarm
@@ -79,8 +95,12 @@ async def entrypoint(ctx: JobContext):
     history = CallHistory(ctx)
     if history.task and any(p.identity.startswith("caller-") for p in ctx.room.remote_participants.values()):
         history.send("started")
+    inference = Inference.from_env()
     try:
-        await asyncio.to_thread(verify_ollama)
+        if inference.mode == "local":
+            from providers.ollama import verify_ollama
+
+            await asyncio.to_thread(verify_ollama)
     except RuntimeError:
         history.send("ended", status="failed", reason="local_model_unavailable")
         logger.error("Ollama is unavailable for the requested call.")
@@ -90,8 +110,12 @@ async def entrypoint(ctx: JobContext):
     studio = Studio(ctx.room.name)
     try:
         config = await studio.configure()
-        model_path = voice_path(config["voice"])
-        speech = ctx.proc.userdata["tts"] if model_path == PIPER_MODEL else await asyncio.to_thread(PiperTTS, model_path)
+        if inference.mode == "local":
+            from providers.piper import PiperTTS
+
+            model_path = voice_path(config["voice"])
+            speech = (ctx.proc.userdata["tts"] if model_path == PIPER_MODEL
+                      else await asyncio.to_thread(PiperTTS, model_path))
     except Exception:
         history.send("ended", status="failed", reason="agent_configuration_unavailable")
         logger.warning("Agent configuration or voice could not be loaded.")
@@ -104,11 +128,22 @@ async def entrypoint(ctx: JobContext):
         if await tool_session.claim():
             scheduler = Scheduler(tool_session)
 
+    if inference.mode == "cloud":
+        from providers.cloud import CONNECT_OPTIONS, create_models
+
+        recognizer, model, speech = create_models(inference)
+        options = CONNECT_OPTIONS
+    else:
+        from providers.ollama import LLM_CONNECT_OPTIONS, create_llm
+
+        recognizer, model = ctx.proc.userdata["stt"], create_llm()
+        options = SessionConnectOptions(llm_conn_options=LLM_CONNECT_OPTIONS)
+
     session = AgentSession(
         vad=ctx.proc.userdata["vad"],
-        stt=ctx.proc.userdata["stt"],
-        llm=create_llm(),
-        conn_options=SessionConnectOptions(llm_conn_options=LLM_CONNECT_OPTIONS),
+        stt=recognizer,
+        llm=model,
+        conn_options=options,
         tts=speech,
         turn_handling={
             "turn_detection": "vad",
@@ -130,7 +165,13 @@ async def entrypoint(ctx: JobContext):
 
     async def report_failure():
         await provider_failed.wait()
-        await ctx.room.local_participant.set_attributes({"callpilot.error": "local-model"})
+        is_cloud = inference.mode == "cloud"
+        try:
+            await ctx.room.local_participant.set_attributes(
+                {"callpilot.error": "inference-provider" if is_cloud else "local-model"})
+        finally:
+            if is_cloud:
+                ctx.shutdown(reason="voice_pipeline_error")
 
     async def enforce_limit():
         await asyncio.sleep(config["max_duration_seconds"])
@@ -149,6 +190,11 @@ async def entrypoint(ctx: JobContext):
         reporter.cancel()
         limiter.cancel()
         await asyncio.gather(reporter, limiter, return_exceptions=True)
+        if inference.mode == "cloud":
+            try:
+                await session.aclose()
+            finally:
+                await asyncio.gather(recognizer.aclose(), model.aclose(), speech.aclose(), return_exceptions=True)
 
     ctx.add_shutdown_callback(cleanup)
     await session.start(
@@ -167,9 +213,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] in {"start", "dev"}:
         validate_livekit()
         try:
-            verify_ollama()
-            PiperTTS()
-            WhisperSTT()
+            validate_inference(Inference.from_env())
         except Exception as exc:
-            raise SystemExit(f"Local model startup check failed: {exc}") from exc
+            raise SystemExit(f"Inference startup check failed: {exc}") from exc
     cli.run_app(server)

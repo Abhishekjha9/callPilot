@@ -15,6 +15,7 @@ from sqlalchemy import func, or_, select
 from .config import Settings
 from .database import now, open_database
 from .integrations import deliver_due, emit
+from .inference import Inference
 from .tools import expire_holds
 from .outbound import process_outbound
 from .sip_outbound import PREFIX, reconcile_sip
@@ -63,6 +64,20 @@ async def summarize(messages):
             {"role": "user", "content": json.dumps(transcript)},
         ],
     }
+    inference = Inference.from_env()
+    if inference.mode == "cloud":
+        inference.require_cloud_keys()
+        request["messages"][0]["content"] += " Return only a JSON object matching this schema: " + json.dumps(
+            Analysis.model_json_schema())
+        async with httpx.AsyncClient(timeout=httpx.Timeout(25, connect=5)) as client:
+            reply = await client.post(f"{inference.groq_url}/chat/completions",
+                headers={"Authorization": f"Bearer {inference.groq_key}"},
+                json={"model": inference.groq_model, "messages": request["messages"], "stream": False,
+                      "max_completion_tokens": 1100, "response_format": {"type": "json_object"},
+                      **inference.groq_reasoning()})
+            reply.raise_for_status()
+        return Analysis.model_validate_json(reply.json()["choices"][0]["message"]["content"])
+
     base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     async with httpx.AsyncClient(timeout=90) as client:
         reply = await client.post(f"{base}/api/chat", json=request)

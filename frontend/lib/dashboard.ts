@@ -88,6 +88,8 @@ export type Overview = {
 };
 export type AppSettings = {
   recording_retention_days: number; reporting_timezone: string; summary_model: string; maximum_recording_mib: number;
+  inference_mode: "cloud" | "local" | "invalid";
+  inference_providers: { name: string; model: string; configured: boolean }[];
 };
 
 const stamp = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });

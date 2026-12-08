@@ -2,6 +2,41 @@
 
 CallPilot AI connects a browser microphone to Alex, the English-speaking AI assistant for Vertexx Studio. CallPilot includes persistent history, analytics, opt-in local recording, configurable agents, scoped knowledge, and post-call lead extraction.
 
+## Inference mode
+
+Cloud is the preferred mode for a CPU-only deployment. Set the deployment selector `CALLPILOT_INFERENCE_MODE` in the private root `.env`, shared by the backend, worker, and agent. Choose `cloud` to require cloud credentials, `local` to use Whisper, Ollama, and Piper, or `auto` to prefer Cloud when credentials are configured. With neither key, `auto` uses Local. With only one key, Cloud reports the missing key. Settings shows the selected provider models and whether their configuration is present. Cloud mode uses the configured Aura voice across agents and keeps saved Piper voice choices for Local mode.
+
+```dotenv
+CALLPILOT_INFERENCE_MODE=cloud
+DEEPGRAM_API_KEY=
+GROQ_API_KEY=
+DEEPGRAM_STT_URL=https://api.in.deepgram.com/v1/listen
+DEEPGRAM_TTS_URL=https://api.in.deepgram.com/v1/speak
+DEEPGRAM_STT_MODEL=nova-3
+DEEPGRAM_STT_LANGUAGE=en-US
+DEEPGRAM_TTS_MODEL=aura-2-andromeda-en
+GROQ_BASE_URL=https://api.groq.com/openai/v1
+GROQ_MODEL=openai/gpt-oss-20b
+CALLPILOT_SIP_ENABLED=0
+CALLPILOT_SIP_NETWORK_VERIFIED=0
+```
+
+Keep the existing LiveKit project credentials, PostgreSQL URL, service key, and frontend origin. Set `CALLPILOT_API_URL` on the voice agent when the backend is reached on an address other than `http://127.0.0.1:8000`. Groq GPT-OSS 20B supports application-side function tools. CallPilot sends serial tool calls and executes them through its existing tenant-scoped backend. Active turns send audio to Deepgram and conversational text and relevant context to Groq. Deepgram’s India endpoint does not determine Groq processing geography or certify SIP routing. Keep SIP disabled until routing and authorization are confirmed for the full path. [Deepgram regional endpoints](https://developers.deepgram.com/trust-security/your-data) · [Groq tool support](https://console.groq.com/docs/tool-use/overview)
+
+Start the existing PostgreSQL instance and optional n8n. For Cloud mode, install the lightweight requirements and run each service in a separate terminal:
+
+```sh
+.venv/bin/python -m pip install -r backend/requirements.txt -r voice-agent/requirements-cloud.txt
+bash scripts/run.sh backend
+bash scripts/run.sh worker
+bash scripts/run.sh agent
+bash scripts/run.sh frontend
+```
+
+For Local mode, install `voice-agent/requirements.txt`, set `CALLPILOT_INFERENCE_MODE=local`, and also run `bash scripts/run.sh ollama` with the cached models described below. Restart the backend, worker, and voice agent after changing the deployment selector. For a fresh Cloud container, the voice agent can be built with `docker build -f voice-agent/Dockerfile -t callpilot-agent .`. The image runs as a non-root user and includes Silero VAD. It needs CPU, outbound network to LiveKit Cloud, Deepgram and Groq, and access to the private CallPilot API. Run the backend, summary worker, PostgreSQL, frontend, and optional n8n separately. Inject credentials at runtime. The model files, private environment, and application data are excluded from the build context.
+
+Use Browser Test with synthetic speech to verify the active providers before using business data. The existing isolated `scripts/voice_benchmark.py` measures the interval from caller speech end to first returned audio. For a Cloud inference benchmark, use synthetic test credentials and storage with **loopback LiveKit** and set `CALLPILOT_INFERENCE_MODE=cloud` on the benchmark worker and agent. The harness uses a local Piper voice only to generate synthetic caller audio.
+
 ## Install on Apple Silicon
 
 Use Python 3.12, Node.js 24 LTS, pnpm 9, PostgreSQL 15 or newer, Ollama, and a local LiveKit server.
@@ -88,7 +123,7 @@ The voice menu lists installed English Piper model and configuration pairs. To i
 - **Lifecycle.** Token issuance creates a call in PostgreSQL. Alex sends authenticated, ordered lifecycle and transcript events. The maintenance worker also checks LiveKit room membership and resolves stale or interrupted calls even if the browser or agent stops reporting. Duplicate transcript events are ignored. Late finalized events requeue the summary. Transcript timestamps reflect when the agent received or committed each message.
 - **Agent dispatch and retrieval.** The backend stores a configuration snapshot per call. The voice worker reads it through a service-authenticated endpoint, so prompts, greetings, voices, duration limits, and source revisions stay stable across edits. PostgreSQL 15 full-text search uses a GIN index to retrieve up to three passages scoped to those revisions. Uploaded fact text is supplied as untrusted, turn-local context. Deleting a source revokes its passages, including prior revisions. [PostgreSQL full-text indexes](https://www.postgresql.org/docs/15/textsearch-indexes.html) · [LiveKit turn-scoped retrieval](https://docs.livekit.io/agents/logic/external-data/)
 - **Recording.** The browser mixes the published microphone and subscribed agent audio using a single Web Audio clock and records that stream with MediaRecorder. Local self-hosted [Egress requires a separate service and Redis](https://docs.livekit.io/transport/self-hosting/egress/). The browser approach keeps the local deployment small. The backend stores audio in a replaceable local storage adapter under `.callpilot/recordings/` by default. PostgreSQL stores only metadata. Playback and downloads require a dashboard session, and deletion removes the private file. The worker enforces `RECORDING_RETENTION_DAYS`. Set `RECORDING_DIR` to override the storage directory.
-- **Summaries.** One separate worker leases jobs from PostgreSQL, asks Ollama for schema-constrained JSON, validates the result and persists it. Interrupted jobs become eligible again after lease expiry. The worker defers analysis during live calls, automatically retries transient failures, and exposes manual retry for failed summaries. Lead extraction uses the same durable job, requires caller evidence, and preserves manually edited records. Reprocessing can update an unedited lead for the same call. Leads from separate calls remain separate.
+- **Summaries.** One separate worker leases jobs from PostgreSQL, asks the selected inference provider for structured JSON, validates the result and persists it. Interrupted jobs become eligible again after lease expiry. The worker defers analysis during live calls, automatically retries transient failures, and exposes manual retry for failed summaries. Lead extraction uses the same durable job, requires caller evidence, and preserves manually edited records. Reprocessing can update an unedited lead for the same call. Leads from separate calls remain separate.
 - **Dashboard.** Overview, call history, call details, analytics, and settings share a responsive sidebar. Metrics and date filters use UTC. History search, sorting, and pagination execute in PostgreSQL.
 
 ## API routes

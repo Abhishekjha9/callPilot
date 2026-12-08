@@ -1,10 +1,12 @@
 import os
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT.parent))
 if os.getenv("CALLPILOT_DEMO_ISOLATED") != "1":
     load_dotenv(ROOT / ".env")
     load_dotenv(ROOT.parent / ".env")

@@ -33,6 +33,27 @@ class SummaryTests(unittest.IsolatedAsyncioTestCase):
             Analysis.model_validate({"summary": "Text", "outcome": "booked", "follow_up_required": "yes",
                                      "key_points": [], "customer_requirements": []})
 
+    async def test_cloud_summary_uses_groq_and_keeps_schema_validation(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        response = MagicMock()
+        response.json.return_value = {"choices": [{"message": {"content": (
+            '{"summary":"Caller asked about hours.","outcome":"information_requested",'
+            '"customer_requirements":[],"key_points":[],"follow_up_required":false,"lead":null}'
+        )}}]}
+        with patch.dict("os.environ", {"CALLPILOT_INFERENCE_MODE": "cloud",
+                                       "DEEPGRAM_API_KEY": "test", "GROQ_API_KEY": "test"}), \
+                patch("backend.app.worker.httpx.AsyncClient") as client:
+            post = client.return_value.__aenter__.return_value.post
+            post.return_value = response
+            result = await summarize([SimpleNamespace(speaker="caller", content="What are your hours?")])
+            self.assertEqual(result.outcome, "information_requested")
+            self.assertEqual(post.call_args.args[0], "https://api.groq.com/openai/v1/chat/completions")
+            payload = post.call_args.kwargs["json"]
+            self.assertEqual(payload["model"], "openai/gpt-oss-20b")
+            self.assertEqual(payload["response_format"], {"type": "json_object"})
+            self.assertFalse(payload["stream"])
 
 @unittest.skipUnless(os.getenv("CALLPILOT_TEST_DATABASE_URL"), "Set CALLPILOT_TEST_DATABASE_URL to a dedicated test database.")
 class PostgresTests(unittest.TestCase):

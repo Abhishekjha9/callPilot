@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Date, cast, func, or_, select
 
 from .database import now
+from .inference import Inference
 from .lifecycle import sessions
 from .models import Agent, Call, Recording, Summary, SummaryJob, Transcript
 from .recordings import LocalRecordingStorage, retention_days
@@ -21,8 +22,30 @@ Status = Literal["connecting", "active", "completed", "failed", "interrupted"]
 
 @router.get("/dashboard/settings", dependencies=ADMIN)
 def settings():
+    try:
+        config = Inference.from_env()
+    except ValueError:
+        mode, providers = "invalid", []
+        summary_model = "Unavailable"
+    else:
+        mode = config.mode
+        if mode == "cloud":
+            providers = [
+                {"name": "Deepgram STT", "model": config.stt_model, "configured": bool(config.deepgram_key)},
+                {"name": "Groq LLM", "model": config.groq_model, "configured": bool(config.groq_key)},
+                {"name": "Deepgram TTS", "model": config.tts_model, "configured": bool(config.deepgram_key)},
+            ]
+            summary_model = config.groq_model
+        else:
+            providers = [
+                {"name": "Whisper STT", "model": os.getenv("WHISPER_MODEL", "base.en"), "configured": True},
+                {"name": "Ollama LLM", "model": os.getenv("OLLAMA_MODEL", "llama3.2:3b"), "configured": True},
+                {"name": "Piper TTS", "model": os.getenv("PIPER_VOICE", "en_US-lessac-medium"), "configured": True},
+            ]
+            summary_model = providers[1]["model"]
     return {"recording_retention_days": retention_days(), "reporting_timezone": "UTC",
-            "summary_model": os.getenv("OLLAMA_MODEL", "llama3.2:3b"), "maximum_recording_mib": 32}
+            "summary_model": summary_model, "maximum_recording_mib": 32, "inference_mode": mode,
+            "inference_providers": providers}
 
 
 class CallRow(BaseModel):

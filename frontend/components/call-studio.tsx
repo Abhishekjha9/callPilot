@@ -222,7 +222,9 @@ function Studio({ room, onNewSession, target, embedded, userId, organizationId, 
       operation.current = null;
       setFailure(agentError === "agent-config"
         ? "The selected agent or Piper voice could not load. Check its settings and try again."
-        : "A local voice model failed. Check Ollama and the voice agent logs, then retry.");
+        : agentError === "local-model"
+          ? "A local voice model failed. Check Ollama and the voice agent logs, then retry."
+          : "The voice provider failed. Check the voice agent logs, then retry.");
       setPhase("Error");
       if (capture.current) {
         void capture.current.recorder.finish(false);

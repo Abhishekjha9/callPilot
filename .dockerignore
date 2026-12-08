@@ -1,0 +1,9 @@
+*
+!voice-agent/
+!voice-agent/requirements-cloud.txt
+!voice-agent/*.py
+!voice-agent/providers/
+!voice-agent/providers/*.py
+!backend/
+!backend/app/
+!backend/app/inference.py

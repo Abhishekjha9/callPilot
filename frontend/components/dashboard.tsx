@@ -286,12 +286,16 @@ function SummaryList({ title, items }: { title: string; items: string[] }) {
 export function SettingsPage() {
   const source = useResource<AppSettings>("/dashboard/settings");
   return <>
-    <Heading title="Settings" description="Local workspace settings are managed through the backend environment file." />
+    <Heading title="Settings" description="Select Cloud or Local with CALLPILOT_INFERENCE_MODE in the backend environment." />
     {source.data ? <section className="dash-card">
       <dl className="detail-grid">
         <div><dt>Recording</dt><dd>Off by default, with consent per call</dd></div>
         <div><dt>Recording retention</dt><dd>{source.data.recording_retention_days} days</dd></div>
         <div><dt>Maximum recording size</dt><dd>{source.data.maximum_recording_mib} MiB</dd></div>
+        <div><dt>Inference mode</dt><dd>{label(source.data.inference_mode)}</dd></div>
+        {source.data.inference_providers.map(provider => <div key={provider.name}>
+          <dt>{provider.name}</dt><dd>{provider.model} · {provider.configured ? "Configured" : "API key missing"}</dd>
+        </div>)}
         <div><dt>Summary model</dt><dd>{source.data.summary_model}</dd></div>
         <div><dt>Reporting timezone</dt><dd>{source.data.reporting_timezone}</dd></div>
       </dl>
