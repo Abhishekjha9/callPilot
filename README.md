@@ -4,7 +4,7 @@ CallPilot AI connects a browser microphone to Alex, the English-speaking AI assi
 
 ## Inference mode
 
-Cloud is the preferred mode for a CPU-only deployment. Set the deployment selector `CALLPILOT_INFERENCE_MODE` in the private root `.env`, shared by the backend, worker, and agent. Choose `cloud` to require cloud credentials, `local` to use Whisper, Ollama, and Piper, or `auto` to prefer Cloud when credentials are configured. With neither key, `auto` uses Local. With only one key, Cloud reports the missing key. Settings shows the selected provider models and whether their configuration is present. Cloud mode uses the configured Aura voice across agents and keeps saved Piper voice choices for Local mode.
+Cloud is the preferred mode for a CPU-only deployment. Set the deployment selector `CALLPILOT_INFERENCE_MODE` in the private root `.env`, shared by the backend, worker, and agent. Choose `cloud` to require cloud credentials, `local` to use Whisper, Ollama, and Piper, or `auto` to prefer Cloud when credentials are configured. With neither key, `auto` uses Local. With only one key, Cloud reports the missing key. Settings shows the selected provider models and whether their configuration is present. Cloud mode uses each agent's selected Aura voice. Local mode uses the agent's installed Piper voice, or the configured Piper default when its selected voice is an Aura model.
 
 ```dotenv
 CALLPILOT_INFERENCE_MODE=cloud
@@ -244,7 +244,7 @@ Use only a dedicated database for integration tests. For a browser regression, m
 
 - Closing or refreshing the tab before capture finalizes can lose the recording. The worker marks abandoned uploads incomplete. Finalized audio is staged in IndexedDB where available and can be retried within the 24-hour upload window from the same browser profile. Private browsing, quota restrictions, or clearing site data can prevent recovery. Recordings are buffered in the tab, capped at 32 MiB, and may begin with an initial gap as tracks subscribe. Transcript timestamps are server event times, so the UI does not use them as recording seek offsets.
 - If LiveKit reconciliation closes a call after an agent crash, the recorded end time is an estimate based on the last observed membership. Final transcript events still queued inside a crashed process can be lost.
-- Scanned PDFs require OCR before upload. Lexical retrieval depends on matching terms, and a local model can still misinterpret retrieved passages. The app exposes only installed English voices. Configuration changes apply to new calls.
+- Scanned PDFs require OCR before upload. Lexical retrieval depends on matching terms, and a local model can still misinterpret retrieved passages. Local inference exposes installed English Piper voices; cloud inference offers validated Deepgram Aura voices. Configuration changes apply to new calls.
 - Whisper is English-only and produces text at utterance boundaries. Local cold starts can add latency. Summary input is bounded for long calls, and output quality depends on the local model.
 - Local authentication uses per-user sessions, organization memberships, origin checks, and rate limits. Keep the services bound to loopback during local development.
 
@@ -252,6 +252,8 @@ Phase 1 voice implementation references include the [LiveKit Ollama integration]
 
 
 ## Local accounts and migrated data
+
+For a single-business portfolio demo, set `CALLPILOT_ENV=local` and `CALLPILOT_LOCAL_DEMO=1` in the private root `.env`. Visiting `http://localhost:3000/dashboard` then obtains a server-side session for an existing owner of the original business. The endpoint requires a loopback client and host, rejects forwarded requests, and is disabled unless both settings are explicit. Public access continues to require normal authentication. Turn off the flag before exposing the backend through a proxy.
 
 New accounts can create a business from [Sign up](http://localhost:3000/signup). Use synthetic addresses such as `owner@example.test`. Sign-in uses the existing business membership and prefers the original default business when the account belongs to it. Organization, invitation, role, and tenant-switch APIs remain available for administrators.
 

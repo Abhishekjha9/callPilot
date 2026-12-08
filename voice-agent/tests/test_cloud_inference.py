@@ -19,6 +19,19 @@ from providers.cloud import CONNECT_OPTIONS, create_models
 
 
 class InferenceModeTests(TestCase):
+    def test_agent_voice_is_used_only_by_cloud_tts(self):
+        config = Inference("cloud", deepgram_key="synthetic", groq_key="synthetic",
+                           stt_url="https://api.in.deepgram.com/v1/listen",
+                           tts_url="https://api.in.deepgram.com/v1/speak",
+                           groq_url="https://api.groq.com/openai/v1", stt_model="nova-3",
+                           stt_language="en-US", tts_model="aura-2-andromeda-en", groq_model="openai/gpt-oss-20b")
+        with patch("providers.cloud.deepgram.TTS") as tts:
+            for voice in ("aura-2-apollo-en", "aura-2-thalia-en"):
+                create_models(config, voice=voice)
+                self.assertEqual(tts.call_args.kwargs["model"], voice)
+            create_models(config, voice="en_US-lessac-medium")
+            self.assertEqual(tts.call_args.kwargs["model"], config.tts_model)
+
     def test_auto_and_explicit_modes(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(Inference.from_env().mode, "local")

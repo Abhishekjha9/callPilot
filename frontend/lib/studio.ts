@@ -87,6 +87,8 @@ export type Agent = AgentInput & {
 export type Source = {
   id: string;
   name: string;
+  category: string;
+  enabled: boolean;
   filename: string;
   kind: string;
   size_bytes: number;

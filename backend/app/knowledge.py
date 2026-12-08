@@ -6,7 +6,7 @@ from pathlib import PurePath
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, func, literal_column, select, tuple_
 
 from .agents import internal
@@ -80,6 +80,8 @@ class SourceResult(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     name: str
+    category: str
+    enabled: bool
     filename: str
     kind: str
     size_bytes: int
@@ -90,7 +92,57 @@ class SourceResult(BaseModel):
 
 class SourceDetail(SourceResult):
     preview: str
+    content: str
     agent_ids: list[UUID]
+
+
+class KnowledgeEntry(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    category: str = Field(default="General", min_length=1, max_length=80)
+    content: str = Field(min_length=1, max_length=MAX_TEXT)
+    enabled: bool = True
+
+    @field_validator("name", "category")
+    @classmethod
+    def nonempty_label(cls, value):
+        if not value.strip():
+            raise ValueError("Enter a nonempty title and category.")
+        return value.strip()
+
+
+@router.post("/entries", status_code=201, dependencies=[Depends(admin_required)])
+async def create_entry(request: Request, payload: KnowledgeEntry) -> SourceResult:
+    check_origin(request)
+    pieces = chunks(payload.content)
+    if not pieces:
+        raise HTTPException(422, "Enter knowledge content.")
+    async with sessions(request).begin() as db:
+        source = KnowledgeSource(organization_id=tenant(request), name=payload.name.strip(),
+            category=payload.category.strip(), enabled=payload.enabled, body=payload.content,
+            filename="entry.md", kind="md", size_bytes=len(payload.content.encode()))
+        db.add(source)
+        await db.flush()
+        db.add_all([KnowledgeChunk(source_id=source.id, revision=source.revision, position=i, content=piece)
+                    for i, piece in enumerate(pieces)])
+        return SourceResult.model_validate(source)
+
+
+@router.put("/{source_id}/entry", dependencies=[Depends(admin_required)])
+async def update_entry(request: Request, source_id: UUID, payload: KnowledgeEntry) -> SourceResult:
+    check_origin(request)
+    pieces = chunks(payload.content)
+    if not pieces:
+        raise HTTPException(422, "Enter knowledge content.")
+    async with sessions(request).begin() as db:
+        source = await own_source(db, source_id, tenant(request), lock={})
+        source.revision += 1
+        source.name, source.category, source.enabled = payload.name.strip(), payload.category.strip(), payload.enabled
+        source.body, source.kind, source.filename = payload.content, "md", "entry.md"
+        source.size_bytes, source.updated_at = len(payload.content.encode()), now()
+        await db.flush()
+        db.add_all([KnowledgeChunk(source_id=source.id, revision=source.revision, position=i, content=piece)
+                    for i, piece in enumerate(pieces)])
+        return SourceResult.model_validate(source)
 
 
 async def own_source(db, source_id, organization_id, lock=None):
@@ -121,9 +173,10 @@ async def source_upload(request, name, filename, faq, source_id=None):
             source.revision += 1
             source.name, source.filename, source.kind, source.size_bytes = name.strip(), filename, kind, len(data)
             source.updated_at = now()
+            source.body = data.decode("utf-8-sig") if kind != "pdf" else "\n\n".join(pieces)
         else:
             source = KnowledgeSource(organization_id=organization_id, name=name.strip(), filename=filename, kind=kind,
-                                     size_bytes=len(data))
+                                     size_bytes=len(data), body=data.decode("utf-8-sig") if kind != "pdf" else "\n\n".join(pieces))
             db.add(source)
         await db.flush()
         db.add_all([KnowledgeChunk(source_id=source.id, revision=source.revision, position=index, content=content)
@@ -132,11 +185,21 @@ async def source_upload(request, name, filename, faq, source_id=None):
 
 
 @router.get("")
-async def list_sources(request: Request) -> list[SourceResult]:
+async def list_sources(request: Request, q: str = Query("", max_length=200)) -> list[SourceResult]:
+    """List sources; ``q`` matches the title, category or the current revision's full text (PostgreSQL FTS)."""
+    query = select(KnowledgeSource).where(KnowledgeSource.organization_id == tenant(request))
+    text = q.strip()
+    if text:
+        terms = func.websearch_to_tsquery(literal_column("'english'::regconfig"), text)
+        matching = select(KnowledgeChunk.source_id).where(
+            KnowledgeChunk.source_id == KnowledgeSource.id, KnowledgeChunk.revision == KnowledgeSource.revision,
+            KnowledgeChunk.search_vector.op("@@")(terms))
+        pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        query = query.where(KnowledgeSource.name.ilike(pattern) | KnowledgeSource.category.ilike(pattern)
+                            | matching.exists())
     async with sessions(request)() as db:
         return [SourceResult.model_validate(row) for row in await db.scalars(
-            select(KnowledgeSource).where(KnowledgeSource.organization_id == tenant(request))
-            .order_by(KnowledgeSource.updated_at.desc(), KnowledgeSource.id))]
+            query.order_by(KnowledgeSource.updated_at.desc(), KnowledgeSource.id))]
 
 
 @router.post("", status_code=201, dependencies=[Depends(admin_required)])
@@ -160,6 +223,7 @@ async def detail(request: Request, source_id: UUID) -> SourceDetail:
         ).order_by(KnowledgeChunk.position).limit(3)))
         assigned = list(await db.scalars(select(AgentKnowledge.agent_id).where(AgentKnowledge.source_id == source_id)))
         return SourceDetail(**SourceResult.model_validate(source).model_dump(), preview="\n\n".join(preview)[:3500],
+                            content=source.body,
                             agent_ids=assigned)
 
 
@@ -222,7 +286,7 @@ async def search(db, organization_id, revisions: dict, query: str):
         KnowledgeSource, KnowledgeSource.id == KnowledgeChunk.source_id
     ).where(
         tuple_(KnowledgeChunk.source_id, KnowledgeChunk.revision).in_(pairs),
-        KnowledgeSource.organization_id == organization_id,  # a snapshot can only ever read its own tenant's sources
+        KnowledgeSource.organization_id == organization_id, KnowledgeSource.enabled.is_(True),
         KnowledgeChunk.search_vector.op("@@")(query),
     ).order_by(func.ts_rank_cd(KnowledgeChunk.search_vector, query).desc(), KnowledgeChunk.id).limit(3))
     return [{"source": name, "text": content[:1400]} for name, content in result]

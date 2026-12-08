@@ -6,12 +6,14 @@ from unittest.mock import patch
 from uuid import UUID
 
 import jwt
+import httpx
 from alembic import command
 from alembic.config import Config
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend.app.database import now, open_database
+from backend.app import agents as agent_routes
 from backend.app.knowledge import parse_document
 from backend.app.leads import LeadDraft, save_extracted_lead, supported
 from backend.app.main import app
@@ -120,6 +122,58 @@ class StudioTests(unittest.TestCase):
                                                   json={"query": "onboarding phrase"})), [])
         self.body(self.client.post("/api/auth/logout"))
         self.assertEqual(self.client.post("/api/livekit/token", json={"agent_id": second["id"]}).status_code, 401)
+
+    def test_editable_knowledge_and_voice_snapshot(self):
+        self.login()
+        draft = {"name": "Service notes", "category": "Sales", "content": "The silver lantern plan includes design.",
+                 "enabled": True}
+        source = self.body(self.client.post("/api/knowledge/entries", json=draft), 201)
+        self.assertEqual(source["category"], "Sales")
+        self.assertEqual(self.body(self.client.get("/api/knowledge/" + source["id"]))["content"], draft["content"])
+        found = lambda q: [row["id"] for row in self.body(self.client.get("/api/knowledge", params={"q": q}))]
+        self.assertIn(source["id"], found("lanterns"))  # stemmed full-text match on content
+        self.assertIn(source["id"], found("Sales"))
+        self.assertNotIn(source["id"], found("zebra"))
+        self.assertNotIn(source["id"], found("100%_"))
+        agent, payload = self.create_agent("Voice Test", [source["id"]])
+        payload.update(voice="aura-2-apollo-en", knowledge_ids=[source["id"]])
+        self.body(self.client.put("/api/agents/" + agent["id"], json=payload))
+        _, room = self.token(agent_id=agent["id"])
+        config = self.body(self.client.get(room + "/configuration", headers=self.service))
+        self.assertEqual(config["voice"], "aura-2-apollo-en")
+        self.assertIn("silver lantern", str(self.body(self.client.post(room + "/knowledge", headers=self.service,
+            json={"query": "silver lantern plan"}))))
+        edited = draft | {"content": "The coral meadow plan includes hosting.", "category": "Operations"}
+        self.body(self.client.put("/api/knowledge/" + source["id"] + "/entry", json=edited))
+        _, new_room = self.token(agent_id=agent["id"])
+        self.assertIn("coral meadow", str(self.body(self.client.post(new_room + "/knowledge", headers=self.service,
+            json={"query": "coral meadow plan"}))))
+        self.body(self.client.put("/api/knowledge/" + source["id"] + "/entry", json=edited | {"enabled": False}))
+        self.assertEqual(self.body(self.client.post(new_room + "/knowledge", headers=self.service,
+            json={"query": "coral meadow plan"})), [])
+        self.body(self.client.delete("/api/knowledge/" + source["id"]))
+        self.assertEqual(self.client.get("/api/knowledge/" + source["id"]).status_code, 404)
+
+    def test_voice_preview_uses_server_key_and_cache(self):
+        self.login()
+        agent_routes._preview_cache.clear()
+        calls = []
+        def handle(request):
+            calls.append(request)
+            self.assertEqual(request.headers["authorization"], "Token synthetic-preview-key")
+            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"synthetic-mp3")
+        client_class = httpx.AsyncClient
+        with patch.dict(os.environ, {"CALLPILOT_INFERENCE_MODE": "cloud", "DEEPGRAM_API_KEY": "synthetic-preview-key",
+                                  "GROQ_API_KEY": "synthetic-groq-key"}), patch(
+                "backend.app.agents.httpx.AsyncClient", side_effect=lambda **kwargs: client_class(
+                    transport=httpx.MockTransport(handle), **kwargs)):
+            for voice in ("aura-2-apollo-en", "aura-2-thalia-en", "aura-2-apollo-en"):
+                result = self.client.post("/api/agents/voice-preview", json={"voice": voice})
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.headers["content-type"], "audio/mpeg")
+                self.assertEqual(result.content, b"synthetic-mp3")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.client.post("/api/agents/voice-preview", json={"voice": "invalid"}).status_code, 422)
 
     def test_identical_caller_evidence_stays_separate_and_manual_edit_wins(self):
         self.login()

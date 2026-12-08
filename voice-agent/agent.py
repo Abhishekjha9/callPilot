@@ -152,7 +152,7 @@ async def entrypoint(ctx: JobContext):
         if inference.mode == "local":
             from providers.piper import PiperTTS
 
-            model_path = voice_path(config["voice"])
+            model_path = voice_path(config["voice"] if config["voice"].startswith(("en_", "en-")) else PIPER_MODEL.stem)
             speech = (ctx.proc.userdata["tts"] if model_path == PIPER_MODEL
                       else await asyncio.to_thread(PiperTTS, model_path))
     except Exception:
@@ -172,7 +172,7 @@ async def entrypoint(ctx: JobContext):
     if inference.mode == "cloud":
         from providers.cloud import CONNECT_OPTIONS, PHONE_CONNECT_OPTIONS, create_models
 
-        recognizer, model, speech = create_models(inference, phone_test=teler_call)
+        recognizer, model, speech = create_models(inference, phone_test=teler_call, voice=config.get("voice"))
         options = PHONE_CONNECT_OPTIONS if teler_call else CONNECT_OPTIONS
     else:
         from providers.ollama import LLM_CONNECT_OPTIONS, create_llm

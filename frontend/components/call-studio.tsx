@@ -8,6 +8,7 @@ import { ConnectionState, Room, RoomEvent, type TextStreamHandler } from "liveki
 import Link from "next/link";
 import type { Session } from "./account";
 import { prepareRecording } from "../lib/recording";
+import { BrandMark } from "./brand";
 import { useResource } from "../lib/dashboard";
 import { pendingRecordings, pruneRecording, sendRecording, stageRecording, type PendingRecording } from "../lib/recording-outbox";
 import { useEffect, useRef, useState } from "react";
@@ -52,9 +53,9 @@ function micError(error: unknown) {
 }
 
 type AgentChoice = { id: string; name: string; organization: string; active: boolean; archived_at: string | null; is_default: boolean };
-type StudioProps = { target?: AgentChoice; embedded?: boolean; mockNumber?: string; outboundContact?: string };
+type StudioProps = { target?: AgentChoice; embedded?: boolean; mockNumber?: string; outboundContact?: string; bare?: boolean };
 
-export function CallStudio({ target, embedded = false, mockNumber, outboundContact }: StudioProps) {
+export function CallStudio({ target, embedded = false, mockNumber, outboundContact, bare = false }: StudioProps) {
   const session = useResource<Session>("/auth/me");
   const [requested, setRequested] = useState(0);
   const current = session.data;
@@ -64,7 +65,7 @@ export function CallStudio({ target, embedded = false, mockNumber, outboundConta
       : <p role="status">{session.error ?? "Loading the voice workspace…"}</p>}
   </section>;
   return <RoomSession key={current.user.id + ":" + current.organization.id + ":" + requested}
-    userId={current.user.id} organizationId={current.organization.id} target={target} embedded={embedded} mockNumber={mockNumber} outboundContact={outboundContact}
+    userId={current.user.id} organizationId={current.organization.id} target={target} embedded={embedded} mockNumber={mockNumber} outboundContact={outboundContact} bare={bare}
     onNewSession={() => setRequested(requested + 1)} />;
 }
 
@@ -96,7 +97,7 @@ function RoomSession(options: RoomOptions) {
   return <RoomContext.Provider value={room}><Studio room={room} {...options} /></RoomContext.Provider>;
 }
 
-function Studio({ room, onNewSession, target, embedded, userId, organizationId, mockNumber, outboundContact }: RoomOptions & { room: Room }) {
+function Studio({ room, onNewSession, target, embedded, userId, organizationId, mockNumber, outboundContact, bare }: RoomOptions & { room: Room }) {
   const catalog = useResource<AgentChoice[]>("/agents");
   const [selection, setSelection] = useState("");
   const [callPersona, setCallPersona] = useState<{ name: string; organization: string }>();
@@ -371,18 +372,18 @@ function Studio({ room, onNewSession, target, embedded, userId, organizationId, 
     : phase === "Connecting" ? "Connecting" : "Offline";
 
   return (
-    <Shell className={embedded ? "embedded-studio" : "shell mx-auto"}>
-      {!embedded && <header className="topbar">
-        <div className="brand"><span className="mark" aria-hidden="true">◈</span> CallPilot <span>AI</span></div>
+    <Shell className={embedded || bare ? "embedded-studio" : "shell mx-auto"}>
+      {!embedded && <header className={bare ? "topbar topbar-bare" : "topbar"}>
+        {bare ? <span /> : <div className="brand"><BrandMark /> CallPilot <span>AI</span></div>}
         <div className="header-controls">
           <span className="transport" aria-label={`Connection ${transport.toLowerCase()}`}>{transport}</span>
-          <Link className="secondary" href="/dashboard">Dashboard</Link>
+          {!bare && <Link className="secondary" href="/dashboard">Dashboard</Link>}
           <button className="secondary" aria-expanded={settings} onClick={() => setSettings(!settings)}>Settings</button>
         </div>
       </header>}
       {settings && <Settings />}
       <div className="intro">
-        <h1>{outboundContact ? "Simulated outbound voice" : mockNumber ? "Mock line " + mockNumber : embedded ? "Test " + persona.name : "Browser test call"}</h1>
+        <h1 className={bare ? "visually-hidden" : undefined}>{outboundContact ? "Simulated outbound voice" : mockNumber ? "Mock line " + mockNumber : embedded ? "Test " + persona.name : "Browser test call"}</h1>
         <p>Talk with {persona.name}, the AI assistant for {persona.organization}.</p>
         {phase === "Idle" && !showConsent && !target && selectable.length > 1 &&
           <label className="workspace-agent">Agent

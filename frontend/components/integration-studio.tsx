@@ -68,7 +68,7 @@ export function IntegrationStudio() {
   }
 
   return <>
-    <Heading title="Integrations" description="Signed webhooks and n8n endpoints. Events are queued in PostgreSQL and delivered by the worker, never during a live call." />
+    <Heading title="Automations" description="Signed webhooks and n8n endpoints. Events are queued in PostgreSQL and delivered by the worker, never during a live call." />
     <p className="scope-note">For safety, only hosts listed in INTEGRATION_ALLOWED_HOSTS can receive events (loopback by default).
       Use scripts/mock_webhook_receiver.py to test locally.</p>
     {error && <p className="dash-error" role="alert">{error}</p>}

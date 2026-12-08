@@ -111,28 +111,38 @@ export function SandboxCampaigns({ agents }: { agents: Agent[] }) {
       max_calls: Number(fields.get("max_calls")), max_usage_seconds: Number(fields.get("max_usage_seconds"))
     }).then(result => { if (result) { setSelected((result as Campaign).id); setSelectedContacts([]); } });
   }
-  return <section className="dash-card">
+  const agentName = agents.find(a => a.id === current?.agent_id)?.name ?? "Unknown agent";
+  return <section className="dash-card campaign-card">
     <div className="dashboard-heading"><h2>Outbound campaigns</h2><span className="dash-pill">One call at a time · no retries</span></div>
-    <p>Select one to five eligible destinations. Calls use the sandbox reference number; the virtual number appears as caller ID.</p>
+    <p className="scope-note">Select one to five eligible destinations. Calls use the sandbox reference number; the virtual number appears as caller ID.</p>
     {error && <p className="dash-error" role="alert">{error}</p>}
-    <form className="studio-form" onSubmit={create}><h3>Create test campaign</h3><div className="studio-fields">
-      <label>Name<input name="name" required maxLength={100} placeholder="Brand discovery" /></label>
-      <label>AI agent<select name="agent_id" required defaultValue=""><option value="" disabled>Select an agent</option>{agents.filter(a => a.active && !a.archived_at).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></label>
-      <label>Maximum duration (seconds)<input name="max_duration_seconds" type="number" min={30} max={600} defaultValue={120} required /></label>
-      <label>Maximum calls<input key={maxDestinations} name="max_calls" type="number" min={1} max={maxDestinations} defaultValue={maxDestinations || 1} required /></label>
-      <label>Maximum usage (seconds)<input name="max_usage_seconds" type="number" min={30} max={3600} defaultValue={600} required /></label>
-    </div><fieldset><legend>Destinations ({selectedContacts.length} / {maxDestinations || "—"})</legend>{eligible.length ? eligible.map(c => <label key={c.id} className="checkline"><input type="checkbox" checked={selectedContacts.includes(c.id)} disabled={!selectedContacts.includes(c.id) && selectedContacts.length >= maxDestinations} onChange={event => setSelectedContacts(old => event.target.checked ? [...old, c.id] : old.filter(id => id !== c.id))} /> {c.name || c.phone} · {c.phone}</label>) : <p>No eligible destinations. <Link href="/dashboard/contacts">Manage contacts</Link>.</p>}</fieldset>
-      <button className="secondary" disabled={busy || !selectedContacts.length || !agents.length || !maxDestinations}>Create campaign</button>
-    </form>
-    <div className="studio-fields"><label>Campaign<select value={current?.id ?? ""} onChange={event => setSelected(event.target.value)}><option value="" disabled>Select campaign</option>{campaigns.data?.map(c => <option key={c.id} value={c.id}>{c.name} · {c.status}</option>)}</select></label>
-      <label>Selected agent<select value={current?.agent_id ?? ""} disabled><option value="">No campaign selected</option>{agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></label></div>
-    {current && <><p role="status">{current.status} · {current.targets.filter(t => t.status === "completed").length} / {current.targets.length} completed · {current.targets.filter(t => t.status === "queued").length} pending · {current.usage_seconds} / {current.max_usage_seconds} usage seconds</p>
+    {!campaigns.data ? <Notice error={campaigns.error} retry={campaigns.reload} /> : current && <div className="campaign-current">
+      <div className="campaign-picker">
+        <label>Campaign<select value={current.id} onChange={event => setSelected(event.target.value)}>
+          {campaigns.data.map(c => <option key={c.id} value={c.id}>{c.name} · {c.status}</option>)}</select></label>
+        <dl className="campaign-facts">
+          <div><dt>Agent</dt><dd>{agentName}</dd></div>
+          <div><dt>Status</dt><dd><span className="dash-pill" data-status={current.status}>{current.status}</span></dd></div>
+          <div><dt>Progress</dt><dd>{current.targets.filter(t => t.status === "completed").length} / {current.targets.length} completed · {current.targets.filter(t => t.status === "queued").length} pending</dd></div>
+          <div><dt>Usage</dt><dd>{current.usage_seconds} / {current.max_usage_seconds} s</dd></div>
+        </dl>
+      </div>
       <div className="record-actions">
         {current.status === "draft" && <button className="primary" disabled={busy} onClick={() => void run(`/sandbox/campaigns/${current.id}/start`)}>Start Calling</button>}
         {current.status === "running" && <button className="secondary" disabled={busy} onClick={() => void run(`/sandbox/campaigns/${current.id}/pause`)}>Pause</button>}
         {current.status === "paused" && <button className="primary" disabled={busy} onClick={() => void run(`/sandbox/campaigns/${current.id}/resume`)}>Resume</button>}
         {["draft", "running", "paused"].includes(current.status) && <button className="danger" disabled={busy} onClick={() => void run(`/sandbox/campaigns/${current.id}/stop`)}>Stop</button>}
-      </div><div className="table-scroll"><table><thead><tr>{["Destination", "Status", "Attempt", "Outcome"].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>{current.targets.map(t => <tr key={t.id}><td>{t.destination.name || t.destination.phone}<small className="cell-note">{t.destination.phone}</small></td><td><span className="dash-pill" data-status={t.status}>{t.status}</span></td><td>{t.attempts} / 1</td><td>{t.call_id ? <Link href={`/dashboard/calls/${t.call_id}`}>View conversation</Link> : t.error ?? "—"}</td></tr>)}</tbody></table></div></>}
-    {!campaigns.data && <Notice error={campaigns.error} retry={campaigns.reload} />}
+      </div>
+      <div className="table-scroll"><table><thead><tr>{["Destination", "Status", "Attempt", "Outcome"].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>{current.targets.map(t => <tr key={t.id}><td>{t.destination.name || t.destination.phone}<small className="cell-note">{t.destination.phone}</small></td><td><span className="dash-pill" data-status={t.status}>{t.status}</span></td><td>{t.attempts} / 1</td><td>{t.call_id ? <Link href={`/dashboard/calls/${t.call_id}`}>View conversation</Link> : t.error ?? "—"}</td></tr>)}</tbody></table></div>
+    </div>}
+    <form className="studio-form campaign-create" onSubmit={create}><h3>Create test campaign</h3><div className="studio-fields studio-fields-3">
+      <label>Name<input name="name" required maxLength={100} placeholder="Brand discovery" /></label>
+      <label>AI agent<select name="agent_id" required defaultValue=""><option value="" disabled>Select an agent</option>{agents.filter(a => a.active && !a.archived_at).map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></label>
+      <label>Maximum calls<input key={maxDestinations} name="max_calls" type="number" min={1} max={maxDestinations} defaultValue={maxDestinations || 1} required /></label>
+      <label>Maximum duration per call (s)<input name="max_duration_seconds" type="number" min={30} max={600} defaultValue={120} required /></label>
+      <label>Spending limit · total usage (s)<input name="max_usage_seconds" type="number" min={30} max={3600} defaultValue={600} required /></label>
+    </div><fieldset className="destination-list"><legend>Destinations ({selectedContacts.length} / {maxDestinations || "—"})</legend>{eligible.length ? eligible.map(c => <label key={c.id} className="destination-chip" data-selected={selectedContacts.includes(c.id)}><input type="checkbox" checked={selectedContacts.includes(c.id)} disabled={!selectedContacts.includes(c.id) && selectedContacts.length >= maxDestinations} onChange={event => setSelectedContacts(old => event.target.checked ? [...old, c.id] : old.filter(id => id !== c.id))} /> {c.name || c.phone}<small>{c.phone}</small></label>) : <p className="scope-note">No eligible destinations yet. Verify a number and record consent in <Link href="/dashboard/contacts">Contacts</Link>.</p>}</fieldset>
+      <button className="primary" disabled={busy || !selectedContacts.length || !agents.length || !maxDestinations}>Create campaign</button>
+    </form>
   </section>;
 }

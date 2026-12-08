@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { useParams, usePathname } from "next/navigation";
-import { createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { API, RECORDING_MISSING, api, callChannel, duration, expectOrganization, formatDate, label, recordingMissing, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
 import { Account, type Organization, type Session } from "./account";
+import { BrandMark } from "./brand";
 import type { Agent } from "../lib/studio";
 import { SandboxCampaigns, SandboxIndicator } from "./sandbox-studio";
 import { ToolActivityPanel } from "./appointment-studio";
@@ -23,6 +24,8 @@ export function DashboardShell({ children }: { children: ReactNode }) {
   const session = useResource<Session>("/auth/me");
   const [changed, setChanged] = useState<Session | null>();
   const [error, setError] = useState("");
+  const demoAttempted = useRef(false);
+  const [demoPending, setDemoPending] = useState(true);
   const current = changed === undefined ? session.data : changed;
   const orgId = current?.organization?.id ?? null;
   const [readyOrg, setReadyOrg] = useState<string | null>(null);
@@ -34,6 +37,16 @@ export function DashboardShell({ children }: { children: ReactNode }) {
     const frame = requestAnimationFrame(() => setReadyOrg(orgId));
     return () => cancelAnimationFrame(frame);
   }, [orgId]);
+  useEffect(() => {
+    if (session.status !== 401 || demoAttempted.current) return;
+    demoAttempted.current = true;
+    if (!["localhost", "127.0.0.1", "::1"].includes(window.location.hostname)) {
+      queueMicrotask(() => setDemoPending(false));
+      return;
+    }
+    void api<Session>("/auth/local-demo", { method: "POST" }).then(setChanged).catch(() => {})
+      .finally(() => setDemoPending(false));
+  }, [session.status]);
 
   async function logout() {
     setError("");
@@ -47,7 +60,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
 
   return <div className="dash-shell">
     <aside className="dash-sidebar">
-      <Link className="brand" href="/dashboard"><span className="mark" aria-hidden="true">◈</span> CallPilot <span>AI</span></Link>
+      <Link className="brand" href="/dashboard"><BrandMark /> CallPilot <span>AI</span></Link>
       <nav aria-label="Dashboard">
         {current?.organization && links.filter(([href]) => !["/dashboard/setup", "/dashboard/integrations"].includes(href) || current.organization?.role !== "member").map(([href, name]) => {
           const current = href === "/dashboard" ? nav === href : nav.startsWith(href);
@@ -62,7 +75,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
       {error && <p className="dash-error" role="alert">{error}</p>}
       {current?.organization ? readyOrg !== orgId ? <Notice /> : <div key={current.organization.id + ":" + current.user.id + ":" + current.organization.role}><ActiveOrganization.Provider value={current.organization}>{children}</ActiveOrganization.Provider></div>
         : current ? <Notice>Your account has no business access. Ask your administrator for an invitation.</Notice>
-        : current === null || session.status === 401 ? <Account complete={setChanged} />
+        : current === null || (session.status === 401 && !demoPending) ? <Account complete={setChanged} />
         : <Notice error={session.error} retry={session.reload} />}
     </main>
   </div>;
@@ -80,7 +93,7 @@ export function Heading({ title, description }: { title: string; description: st
 }
 
 export function CallTable({ calls }: { calls: Call[] }) {
-  if (!calls.length) return <Notice>No matching calls. Start a simulated campaign to see results here.</Notice>;
+  if (!calls.length) return <Notice>No calls yet. Start a sandbox campaign to see conversations here.</Notice>;
   return <div className="table-scroll"><table>
     <thead><tr>{["Call ID", "Agent", "Start time", "Duration", "Status", "Recording", "Summary"].map(name => <th key={name} scope="col">{name}</th>)}</tr></thead>
     <tbody>{calls.map(call => <tr key={call.id}>
@@ -89,8 +102,8 @@ export function CallTable({ calls }: { calls: Call[] }) {
       <td>{call.started_at ? formatDate(call.started_at) : "—"}</td>
       <td>{call.ended_at ? duration(call.duration_seconds) : "—"}</td>
       <td><span className="dash-pill" data-status={call.status}>{label(call.status)}</span></td>
-      <td>{recordingMissing(call) ? <span className="dash-pill" data-status="failed" title={RECORDING_MISSING}>Unavailable</span> : label(call.recording_status)}</td>
-      <td>{label(call.summary_status)}</td>
+      <td className="cap">{recordingMissing(call) ? <span className="dash-pill" data-status="failed" title={RECORDING_MISSING}>Unavailable</span> : label(call.recording_status)}</td>
+      <td className="cap">{label(call.summary_status)}</td>
     </tr>)}</tbody>
   </table></div>;
 }
@@ -121,15 +134,18 @@ export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
         <p>Add business details and try a browser call when you’re ready.</p>
         <Link className="primary" href="/dashboard/setup">Start guided setup</Link>
       </section>}
+    {!data ? <Notice error={source.error} retry={source.reload} /> : <div className="metric-grid" data-count={analytics ? 6 : 4}>
+      {(analytics ? [
+        ["Total calls", data.total], ["Completed", data.completed], ["Failed or interrupted", data.unsuccessful],
+        ["Average duration", duration(data.average_duration_seconds)], ["Conversation minutes", (data.conversation_seconds / 60).toFixed(1)],
+        ["Calls today", data.today],
+      ] : [
+        ["Total calls", data.total], ["Completed", data.completed], ["Average duration", duration(data.average_duration_seconds)],
+        ["Calls today", data.today],
+      ]).map(([title, value]) => <div className="dash-card metric" key={title}><p>{title}</p><strong>{value}</strong></div>)}
+    </div>}
     {!analytics && <><SandboxIndicator /><SandboxCampaigns agents={agents.data ?? []} /></>}
-    {!data ? <Notice error={source.error} retry={source.reload} /> : <>
-      <div className="metric-grid">
-        {[
-          ["Total calls", data.total], ["Completed", data.completed], ["Failed or interrupted", data.unsuccessful],
-          ["Average duration", duration(data.average_duration_seconds)], ["Conversation minutes", (data.conversation_seconds / 60).toFixed(1)],
-          ["Calls today", data.today],
-        ].map(([title, value]) => <div className="dash-card metric" key={title}><p>{title}</p><strong>{value}</strong></div>)}
-      </div>
+    {data && <>
       <section className="dash-card">
         <div className="dashboard-heading"><h2>Daily call volume</h2><label>Period <select value={days} onChange={event => setDays(Number(event.target.value))}>
           <option value={7}>Last 7 days</option><option value={14}>Last 14 days</option><option value={30}>Last 30 days</option>
@@ -286,8 +302,8 @@ export function SettingsPage() {
   const source = useResource<AppSettings>("/dashboard/settings");
   return <>
     <Heading title="Settings" description="Sandbox calling and workspace preferences." />
-    <section className="dash-card"><h2>Advanced settings</h2><p>SIP, Vobiz, mock modes, local inference and developer diagnostics are available separately.</p><Link href="/dashboard/advanced">Open advanced settings</Link></section>
     {source.data ? <section className="dash-card">
+      <h2>Workspace</h2>
       <dl className="detail-grid">
         <div><dt>Sandbox recording</dt><dd>Disabled for outbound campaigns</dd></div>
         <div><dt>Recording retention</dt><dd>{source.data.recording_retention_days} days</dd></div>
@@ -295,5 +311,9 @@ export function SettingsPage() {
         <div><dt>Reporting timezone</dt><dd>{source.data.reporting_timezone}</dd></div>
       </dl>
     </section> : <Notice error={source.error} retry={source.reload} />}
+    <section className="dash-card"><h2>Advanced settings</h2>
+      <p className="scope-note">SIP, Vobiz, mock modes, local inference and developer diagnostics are available separately.</p>
+      <div className="record-actions"><Link className="secondary" href="/dashboard/advanced">Open advanced settings</Link>
+        <Link className="secondary" href="/dashboard/developer">Developer / Test</Link></div></section>
   </>;
 }

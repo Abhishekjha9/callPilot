@@ -2,11 +2,10 @@
 
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { useState, type FormEvent } from "react";
-import { api, formatDate, useResource } from "../lib/dashboard";
+import { useRef, useState, type FormEvent } from "react";
+import { API, api, formatDate, useResource } from "../lib/dashboard";
 import { json, message, receptionistInstructions, toolOptions, type Agent, type AgentInput, type Source, type ToolName } from "../lib/studio";
 import { CallStudio } from "./call-studio";
-import { EditorMode } from "./editor-mode";
 import { Heading, Notice, useActiveOrganization } from "./dashboard";
 
 const home = "/dashboard/agents";
@@ -56,10 +55,34 @@ export function AgentEditPage() {
 function AgentEditor({ initial }: { initial?: Agent }) {
   const router = useRouter();
   const voices = useResource<string[]>("/agents/voices");
+  const cloudVoices = useResource<{ id: string; name: string; gender: string; style: string }[]>("/agents/cloud-voices");
   const knowledge = useResource<Source[]>("/knowledge");
   const [saving, setSaving] = useState(false);
-  const [advanced, setAdvanced] = useState(false);
+  const [selectedVoice, setSelectedVoice] = useState(initial?.voice ?? "aura-2-thalia-en");
+  const [previewing, setPreviewing] = useState("");
+  const [previewError, setPreviewError] = useState("");
+  const [previewUrl, setPreviewUrl] = useState("");
+  const previewCache = useRef(new Map<string, string>());
   const [error, setError] = useState("");
+
+  async function preview(voice: string) {
+    setPreviewError("");
+    setPreviewing(voice);
+    try {
+      let url = previewCache.current.get(voice);
+      if (!url) {
+        const response = await fetch(API + "/api/agents/voice-preview", { method: "POST", credentials: "include",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ voice }) });
+        if (!response.ok) throw new Error("Voice preview is unavailable. Please try again.");
+        url = URL.createObjectURL(await response.blob());
+        previewCache.current.set(voice, url);
+      }
+      setPreviewUrl(url);
+      try { await new Audio(url).play(); }
+      catch { setPreviewError("Preview is ready. Press play below to listen."); }
+    } catch (reason) { setPreviewError(message(reason)); }
+    finally { setPreviewing(""); }
+  }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -68,7 +91,7 @@ function AgentEditor({ initial }: { initial?: Agent }) {
     const payload: AgentInput = {
       name: text("name"), organization: text("organization"), description: text("description"),
       system_prompt: text("system_prompt"), tone: text("tone"), objectives: text("objectives"),
-      voice: text("voice"), greeting: text("greeting"), language: "en",
+      voice: selectedVoice, greeting: text("greeting"), language: "en",
       max_duration_seconds: Number(text("max_duration_seconds")), active: initial?.is_default || data.has("active"),
       knowledge_ids: data.getAll("knowledge").map(String),
       tools: data.getAll("tools").map(String) as ToolName[],
@@ -90,7 +113,6 @@ function AgentEditor({ initial }: { initial?: Agent }) {
     <Heading title={initial ? "Edit " + initial.name : "Create agent"} description="Changes apply to new calls after you save." />
     {error && <p className="dash-error" role="alert">{error}</p>}
     <form onSubmit={save} className="studio-form">
-      <EditorMode advanced={advanced} onChange={setAdvanced} />
       <fieldset className="dash-card"><legend>Identity</legend>
         <div className="studio-fields">
           <label>Name<input name="name" required maxLength={80} defaultValue={initial?.name} /></label>
@@ -100,22 +122,27 @@ function AgentEditor({ initial }: { initial?: Agent }) {
       </fieldset>
       <fieldset className="dash-card"><legend>Receptionist behavior</legend>
         <label>First greeting<textarea name="greeting" required rows={2} maxLength={500} defaultValue={initial?.greeting} /></label>
-        <div hidden={!advanced}>
-          <label>System prompt<textarea name="system_prompt" required rows={5} maxLength={8000}
-            onInvalid={() => setAdvanced(true)} defaultValue={initial?.system_prompt ?? receptionistInstructions} /></label>
-        </div>
-        <label>Tone<input name="tone" maxLength={120} defaultValue={initial?.tone} /></label>
-        <label>What should your receptionist do?<textarea name="objectives" rows={3} maxLength={3000} defaultValue={initial?.objectives} /></label>
+        <label>System instructions<textarea name="system_prompt" required rows={7} maxLength={8000}
+          defaultValue={initial?.system_prompt ?? receptionistInstructions} /></label>
+        <label>Personality and response style<input name="tone" maxLength={120} defaultValue={initial?.tone} placeholder="Warm, concise, and curious" /></label>
+        <label>Conversation objective<textarea name="objectives" rows={3} maxLength={3000} defaultValue={initial?.objectives} /></label>
       </fieldset>
-      <fieldset hidden={!advanced} className="dash-card"><legend>Voice</legend>
-        {!voices.data ? <Notice error={voices.error} retry={voices.reload} /> : <div className="studio-fields">
-          <label>Piper voice<select name="voice" required defaultValue={initial?.voice ?? voices.data[0] ?? ""}>
-            {!voices.data.length && <option value="">No English Piper voice installed</option>}
-            {initial && !voices.data.includes(initial.voice) && <option value={initial.voice}>{initial.voice} is unavailable</option>}
-            {voices.data.map(voice => <option value={voice} key={voice}>{voice}</option>)}
-          </select></label>
-          <label>Language<select name="language" defaultValue="en"><option value="en">English</option></select></label>
+      <fieldset className="dash-card"><legend>Voice</legend>
+        <p className="scope-note">Deepgram Aura-2 voices are used for browser and Teler conversations in cloud mode. A local Piper voice is used only when inference runs locally; with cloud inference it falls back to the default Deepgram voice, and in local mode an Aura voice falls back to the default Piper voice.</p>
+        {!cloudVoices.data ? <Notice error={cloudVoices.error} retry={cloudVoices.reload} /> : <div className="voice-options">
+          {cloudVoices.data.map(voice => <div className="voice-card" data-selected={selectedVoice === voice.id} key={voice.id}>
+            <label><input type="radio" name="voice" value={voice.id} checked={selectedVoice === voice.id} onChange={() => setSelectedVoice(voice.id)} />
+              <strong>{voice.name}</strong><span>{voice.gender} · {voice.style}</span></label>
+            <button className="secondary" type="button" disabled={!!previewing} onClick={() => void preview(voice.id)}>
+              {previewing === voice.id ? "Loading…" : "Preview voice"}</button>
+          </div>)}
         </div>}
+        {previewError && <p role="alert" className="dash-error">{previewError}</p>}
+        {previewUrl && <audio aria-label="Voice preview" controls src={previewUrl} />}
+        {voices.data && <label>Local Piper voice<select value={selectedVoice.startsWith("aura-") ? "" : selectedVoice}
+          onChange={event => setSelectedVoice(event.target.value)}><option value="">Choose a local voice</option>
+          {voices.data.map(voice => <option value={voice} key={voice}>{voice}</option>)}
+        </select></label>}
       </fieldset>
       <fieldset className="dash-card"><legend>Knowledge</legend>
         {knowledge.data ? knowledge.data.length ? <div className="studio-options">
@@ -126,7 +153,7 @@ function AgentEditor({ initial }: { initial?: Agent }) {
         </div> : <p>No sources yet. <Link href="/dashboard/knowledge">Add knowledge</Link></p>
           : <Notice error={knowledge.error} retry={knowledge.reload} />}
       </fieldset>
-      <fieldset hidden={!advanced} className="dash-card"><legend>Tools</legend>
+      <fieldset className="dash-card"><legend>Business tools</legend>
         <p className="scope-note">Tools run on the backend with validated inputs. Bookings are made only after the agent reads
           the details back and the caller clearly says yes. Set working hours on the agent&apos;s scheduling page.</p>
         <div className="studio-options">
@@ -136,13 +163,13 @@ function AgentEditor({ initial }: { initial?: Agent }) {
           </label>)}
         </div>
       </fieldset>
-      <fieldset hidden={!advanced} className="dash-card"><legend>Call settings</legend>
-        <label>Maximum conversation duration in seconds<input type="number" name="max_duration_seconds" required min={30} max={7200} onInvalid={() => setAdvanced(true)}
+      <fieldset className="dash-card"><legend>Call settings</legend>
+        <label>Maximum conversation duration in seconds<input type="number" name="max_duration_seconds" required min={30} max={7200}
           defaultValue={initial?.max_duration_seconds ?? 900} /></label>
         <label className="studio-checkbox"><input type="checkbox" name="active" defaultChecked={initial?.active ?? true}
           disabled={initial?.is_default} /> Active and available for calls</label>
       </fieldset>
-      <button className="primary" disabled={saving || !voices.data?.length || !knowledge.data} type="submit">
+      <button className="primary" disabled={saving || !cloudVoices.data || !knowledge.data} type="submit">
         {saving ? "Saving…" : "Save agent"}
       </button>
     </form>

@@ -285,6 +285,32 @@ async def me(request: Request, context: Context = Depends(signed_in)) -> Me:
         return await me_view(db, context.user_id, context.organization_id)
 
 
+@router.post("/local-demo")
+async def local_demo(request: Request, response: Response) -> Me:
+    """Opt-in loopback-only session for the existing business; normal auth stays intact."""
+    from ipaddress import ip_address
+
+    try:
+        remote = ip_address(client_ip(request)).is_loopback
+    except ValueError:
+        remote = False
+    if (os.getenv("CALLPILOT_LOCAL_DEMO") != "1" or os.getenv("CALLPILOT_ENV", "") not in {"local", "development"}
+            or not remote or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or any(request.headers.get(name) for name in ("forwarded", "x-forwarded-for", "x-real-ip"))):
+        raise HTTPException(404, "Not found.")
+    check_origin(request)
+    limiter.check(f"local-demo:{client_ip(request)}", 10)
+    async with sessions(request).begin() as db:
+        owner = await db.scalar(select(User).join(Membership, Membership.user_id == User.id).where(
+            Membership.organization_id == DEFAULT_ORG_ID, Membership.role == "owner", User.disabled_at.is_(None)
+        ).order_by(Membership.created_at, User.id).limit(1))
+        if owner is None:
+            raise HTTPException(404, "The local business owner is unavailable.")
+        await start_session(db, request, response, owner, DEFAULT_ORG_ID)
+        await db.flush()
+        return await me_view(db, owner.id, DEFAULT_ORG_ID)
+
+
 class Credentials(BaseModel):
     email: Email
     password: Password

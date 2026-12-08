@@ -1,7 +1,11 @@
+import asyncio
+import os
 from datetime import datetime
+from time import monotonic
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import delete, select
 from typing import Annotated, Literal
@@ -11,7 +15,8 @@ from .database import now
 from .lifecycle import sessions
 from .models import (ALEX_ID, Agent, AgentKnowledge, AgentTool, AvailabilityException, AvailabilityRule, Call,
                      KnowledgeSource, SchedulingSettings)
-from .auth import admin_required, dashboard_required, tenant
+from .auth import admin_required, dashboard_required, tenant, actor, limiter
+from .inference import endpoint
 from .security import check_origin, service_required
 
 router = APIRouter(prefix="/api/agents", dependencies=[Depends(dashboard_required)])
@@ -32,7 +37,7 @@ class AgentInput(BaseModel):
     system_prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)]
     greeting: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
     language: Literal["en"] = "en"
-    voice: str = Field(pattern=r"^en[_-][A-Za-z0-9_-]{1,94}$")
+    voice: str = Field(pattern=r"^(?:en[_-][A-Za-z0-9_-]{1,94}|aura-2-[a-z0-9-]+-en)$")
     objectives: str = Field(default="", max_length=3000)
     tone: str = Field(default="", max_length=120)
     max_duration_seconds: int = Field(default=900, ge=30, le=7200)
@@ -63,6 +68,57 @@ def voices():
                   if path.is_file() and path.with_suffix(".onnx.json").is_file())
 
 
+# Deepgram Aura-2 English voices (model ids follow aura-2-{voice}-en).
+CLOUD_VOICES = {
+    "aura-2-thalia-en": {"name": "Thalia", "gender": "Female", "style": "Clear and friendly"},
+    "aura-2-andromeda-en": {"name": "Andromeda", "gender": "Female", "style": "Calm and polished"},
+    "aura-2-luna-en": {"name": "Luna", "gender": "Female", "style": "Gentle and natural"},
+    "aura-2-apollo-en": {"name": "Apollo", "gender": "Male", "style": "Warm and assured"},
+    "aura-2-orion-en": {"name": "Orion", "gender": "Male", "style": "Steady and professional"},
+    "aura-2-arcas-en": {"name": "Arcas", "gender": "Male", "style": "Relaxed and conversational"},
+}
+_preview_cache: dict[str, tuple[float, bytes]] = {}
+_preview_lock = asyncio.Lock()
+PREVIEW_TEXT = "Hello, I'm your CallPilot voice assistant. How can I help today?"
+
+
+class PreviewRequest(BaseModel):
+    voice: str = Field(max_length=40)
+
+    @field_validator("voice")
+    @classmethod
+    def known_voice(cls, value):
+        if value not in CLOUD_VOICES:
+            raise ValueError("Choose one of the listed Deepgram voices.")
+        return value
+
+
+@router.post("/voice-preview")
+async def preview_voice(request: Request, payload: PreviewRequest) -> Response:
+    check_origin(request)
+    key = os.getenv("DEEPGRAM_API_KEY", "").strip()
+    if not key:
+        raise HTTPException(503, "Deepgram is not configured.")
+    async with _preview_lock:
+        cached = _preview_cache.get(payload.voice)
+        if cached and cached[0] > monotonic():
+            return Response(cached[1], media_type="audio/mpeg")
+        limiter.check(f"voice-preview:{actor(request).user_id}", 6)
+        try:
+            async with httpx.AsyncClient(timeout=12) as client:
+                result = await client.post(endpoint("DEEPGRAM_TTS_URL", "https://api.in.deepgram.com/v1/speak"),
+                    params={"model": payload.voice, "encoding": "mp3"},
+                    headers={"Authorization": "Token " + key}, json={"text": PREVIEW_TEXT})
+            result.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, "Voice preview is temporarily unavailable.") from exc
+        if (result.headers.get("content-type", "").split(";")[0] != "audio/mpeg"
+                or not result.content or len(result.content) > 2_000_000):
+            raise HTTPException(502, "Voice preview returned invalid audio.")
+        _preview_cache[payload.voice] = (monotonic() + 3600, result.content)
+        return Response(result.content, media_type="audio/mpeg")
+
+
 async def associations(db, agent_id):
     return list(await db.scalars(select(AgentKnowledge.source_id).where(AgentKnowledge.agent_id == agent_id)))
 
@@ -88,8 +144,8 @@ async def get_agent(db, agent_id, organization_id, lock=False):
 
 
 async def save(db, agent, payload):
-    if payload.voice not in voices():
-        raise HTTPException(422, "Select an installed English Piper voice.")
+    if payload.voice not in voices() and payload.voice not in CLOUD_VOICES:
+        raise HTTPException(422, "Select an available Deepgram or installed Piper voice.")
     ids = set(payload.knowledge_ids)
     installed = set(await db.scalars(select(KnowledgeSource.id).where(
         KnowledgeSource.id.in_(ids), KnowledgeSource.organization_id == agent.organization_id)))
@@ -114,6 +170,11 @@ async def save(db, agent, payload):
 @router.get("/voices")
 def voice_options() -> list[str]:
     return voices()
+
+
+@router.get("/cloud-voices")
+def cloud_voice_options():
+    return [{"id": key, **value} for key, value in CLOUD_VOICES.items()]
 
 
 @router.get("")
@@ -214,7 +275,7 @@ async def snapshot(db, agent_id, *, organization_id=None, testing=False):
     config = AgentInput.model_validate(agent).model_dump(exclude={"knowledge_ids", "active", "tools"})
     sources = await db.execute(select(KnowledgeSource.id, KnowledgeSource.revision).join(
         AgentKnowledge, AgentKnowledge.source_id == KnowledgeSource.id
-    ).where(AgentKnowledge.agent_id == agent.id))
+    ).where(AgentKnowledge.agent_id == agent.id, KnowledgeSource.enabled.is_(True)))
     config["knowledge"] = {str(source_id): revision for source_id, revision in sources}
     config["agent_id"] = str(agent.id)
     # Tool permissions are frozen per call. Availability itself is evaluated live when a tool runs.

@@ -25,6 +25,8 @@ KEEP = {"alembic_version"}
 PRODUCTION_DATA = (ROOT / ".callpilot").resolve()
 # One private scratch area per test process: tests never fall back to production recording or secret paths.
 SCRATCH = Path(tempfile.mkdtemp(prefix="callpilot-tests-"))
+# The developer .env may cap this machine at one line; tests open many calls and patch the cap where they test it.
+os.environ["CALLPILOT_MAX_CONCURRENT_CALLS"] = "100"
 
 
 def isolate_storage():

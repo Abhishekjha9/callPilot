@@ -385,6 +385,9 @@ class KnowledgeSource(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     organization_id: Mapped[UUID] = tenant()
     name: Mapped[str] = mapped_column(String(150))
+    category: Mapped[str] = mapped_column(String(80), default="General", server_default="General")
+    enabled: Mapped[bool] = mapped_column(default=True, server_default="true")
+    body: Mapped[str] = mapped_column(Text, default="", server_default="")
     filename: Mapped[str] = mapped_column(String(180))
     kind: Mapped[str] = mapped_column(String(8))
     size_bytes: Mapped[int]

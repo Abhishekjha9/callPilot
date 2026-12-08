@@ -5,9 +5,9 @@ import { Heading } from "../../../components/dashboard";
 export default function Page() {
   return <>
     <Heading title="Developer / Test"
-      description="Browser test calls run through the local voice agent only. Nothing here dials a phone number or uses a paid service." />
+      description="Talk to an agent from this browser through the configured voice pipeline. Nothing here dials a telephone number." />
     {process.env.NEXT_PUBLIC_CALLPILOT_DEMO === "1" &&
       <p><Link href="/dashboard/demo">Open the local interview demo</Link></p>}
-    <CallStudio />
+    <CallStudio bare />
   </>;
 }

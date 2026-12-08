@@ -94,6 +94,22 @@ class TenancyBase(unittest.TestCase):
 
 
 class AccountTests(TenancyBase):
+    def test_local_demo_opt_in_and_public_block(self):
+        create_user("demo-owner@example.test")
+        with TestClient(app, base_url="http://localhost:8000", client=("127.0.0.1", 41234)) as local:
+            self.assertEqual(local.get("/api/auth/me").status_code, 401)
+            with patch.dict(os.environ, {"CALLPILOT_LOCAL_DEMO": "0"}):
+                self.assertEqual(local.post("/api/auth/local-demo").status_code, 404)
+            with patch.dict(os.environ, {"CALLPILOT_LOCAL_DEMO": "1", "CALLPILOT_ENV": "local"}):
+                with TestClient(app, base_url="http://public.example", client=("203.0.113.5", 41234)) as public:
+                    self.assertEqual(public.post("/api/auth/local-demo").status_code, 404)
+                    self.assertEqual(public.get("/api/agents").status_code, 401)
+                response = local.post("/api/auth/local-demo", headers={"origin": ORIGIN})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["organization"]["id"], str(DEFAULT_ORG_ID))
+                self.assertEqual(local.get("/api/auth/me").status_code, 200)
+                self.assertEqual(local.get("/api/agents").status_code, 200)
+
     def test_signup_login_logout_and_session_cookie(self):
         client = self.client()
         me = self.signup(client, "Founder@Example.test", "Acme Dental")

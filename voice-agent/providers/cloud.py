@@ -18,7 +18,7 @@ PHONE_CONNECT_OPTIONS = replace(
 )
 
 
-def create_models(config, *, phone_test=False):
+def create_models(config, *, phone_test=False, voice=None):
     config.require_cloud_keys()
     llm_options = dict(
         model=config.groq_model, base_url=config.groq_url, api_key=config.groq_key,
@@ -34,5 +34,6 @@ def create_models(config, *, phone_test=False):
     llm = openai.LLM(**llm_options)
     stt = deepgram.STT(model=config.stt_model, language=config.stt_language,
                        api_key=config.deepgram_key, base_url=config.stt_url)
-    tts = deepgram.TTS(model=config.tts_model, api_key=config.deepgram_key, base_url=config.tts_url)
+    tts = deepgram.TTS(model=voice if voice and voice.startswith("aura-2-") else config.tts_model,
+                       api_key=config.deepgram_key, base_url=config.tts_url)
     return stt, llm, tts
