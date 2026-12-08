@@ -101,7 +101,7 @@ export function CallTable({ calls }: { calls: Call[] }) {
       <td>{call.agent_name}<small className="cell-note">{callChannel(call)}</small></td>
       <td>{call.started_at ? formatDate(call.started_at) : "—"}</td>
       <td>{call.ended_at ? duration(call.duration_seconds) : "—"}</td>
-      <td><span className="dash-pill" data-status={call.status}>{label(call.status)}</span></td>
+      <td><span className="dash-pill" data-status={call.outcome}>{label(call.outcome)}</span></td>
       <td className="cap">{recordingMissing(call) ? <span className="dash-pill" data-status="failed" title={RECORDING_MISSING}>Unavailable</span> : label(call.recording_status)}</td>
       <td className="cap">{label(call.summary_status)}</td>
     </tr>)}</tbody>
@@ -136,11 +136,11 @@ export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
       </section>}
     {!data ? <Notice error={source.error} retry={source.reload} /> : <div className="metric-grid" data-count={analytics ? 6 : 4}>
       {(analytics ? [
-        ["Total calls", data.total], ["Completed", data.completed], ["Failed or interrupted", data.unsuccessful],
+        ["Total calls", data.total], ["AI conversations", data.ai_conversations], ["Failed or interrupted", data.unsuccessful],
         ["Average duration", duration(data.average_duration_seconds)], ["Conversation minutes", (data.conversation_seconds / 60).toFixed(1)],
         ["Calls today", data.today],
       ] : [
-        ["Total calls", data.total], ["Completed", data.completed], ["Average duration", duration(data.average_duration_seconds)],
+        ["Total calls", data.total], ["AI conversations", data.ai_conversations], ["Average duration", duration(data.average_duration_seconds)],
         ["Calls today", data.today],
       ]).map(([title, value]) => <div className="dash-card metric" key={title}><p>{title}</p><strong>{value}</strong></div>)}
     </div>}
@@ -161,8 +161,8 @@ export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
 }
 
 type CallPage = { items: Call[]; total: number; page: number; page_size: number };
-export function HistoryPage({ agentId }: { agentId?: string }) {
-  const [query, setQuery] = useState(new URLSearchParams());
+export function HistoryPage({ agentId, initialChannel }: { agentId?: string; initialChannel?: string }) {
+  const [query, setQuery] = useState(new URLSearchParams(initialChannel ? { channel: initialChannel } : {}));
   const [page, setPage] = useState(1);
   const source = useResource<CallPage>("/calls?" + new URLSearchParams({
     ...Object.fromEntries(query), ...(agentId ? { agent_id: agentId } : {}), page: String(page),
@@ -183,6 +183,14 @@ export function HistoryPage({ agentId }: { agentId?: string }) {
         <label>Search<input name="q" placeholder="Call ID or agent" /></label>
         <label>Status<select name="status"><option value="">All statuses</option>
           {["connecting", "active", "completed", "failed", "interrupted"].map(status => <option key={status} value={status}>{label(status)}</option>)}
+        </select></label>
+        <label>Channel<select name="channel" defaultValue={initialChannel ?? ""}><option value="">All channels</option>
+          <option value="telephone">Telephone</option><option value="browser">Browser</option>
+          <option value="simulated_outbound">Simulated outbound</option><option value="simulated_inbound">Simulated inbound</option>
+        </select></label>
+        <label>Outcome<select name="outcome"><option value="">All outcomes</option>
+          <option value="ai_conversation">AI conversation</option><option value="no_conversation">No conversation</option>
+          <option value="failed">Failed</option><option value="interrupted">Interrupted</option>
         </select></label>
         <label>From date<input type="date" name="start" /></label><label>Through date<input type="date" name="end" /></label>
         <label>Sort<select name="sort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="longest">Longest calls</option></select></label>

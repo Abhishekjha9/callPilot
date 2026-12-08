@@ -2,27 +2,36 @@
 
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
-import { api, useResource } from "../lib/dashboard";
+import { api, formatDate, useResource } from "../lib/dashboard";
 import type { Agent } from "../lib/studio";
-import { Notice } from "./dashboard";
+import { Notice, useActiveOrganization } from "./dashboard";
 
 type Destination = { id: string; phone: string; name: string; state: "verified" | "unverified" | "blocked";
   verification_source: "manual" | "provider" | "unverified"; consent: boolean; do_not_call: boolean;
-  provider_rejected: boolean; eligible: boolean };
+  provider_rejected: boolean; eligible: boolean; verified_at: string | null; consent_at: string | null;
+  configured: boolean; campaign_calls: number; last_call_id: string | null };
 type Target = { id: string; destination: Destination; status: string; attempts: number; call_id: string | null; error: string | null };
-type Campaign = { id: string; name: string; agent_id: string; status: string; max_duration_seconds: number;
-  max_calls: number; max_usage_seconds: number; usage_seconds: number; targets: Target[] };
+type Campaign = { id: string; name: string; agent_id: string; status: string; transport: "teler" | "mock";
+  max_duration_seconds: number; max_calls: number; max_usage_seconds: number; usage_seconds: number; targets: Target[] };
 type Capabilities = { mode: "sandbox"; max_verified_destinations: number; verified_destinations: number;
   max_concurrent_calls: number; credit_api_available: boolean; console_url: string; reference_number: string | null;
-  caller_id: string | null };
+  caller_id: string | null; contacts: number; eligible_destinations: number; configured_destination: string | null;
+  configured_destination_imported: boolean | null; historical_teler_calls: number; calling_enabled: boolean;
+  teler_available: boolean; mock_available: boolean };
+
+const verificationText = {
+  manual: "Confirmed in FreJun console by an administrator",
+  provider: "Confirmed by FreJun (a sandbox call completed)",
+  unverified: "Not verified: complete the voice OTP in FreJun first",
+};
 
 function useAction(reload: () => void) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  async function run(path: string, body?: object) {
+  async function run(path: string, body?: object, method: "POST" | "PATCH" | "DELETE" = "POST") {
     setBusy(true); setError("");
     try {
-      const result = await api<unknown>(path, { method: "POST", headers: body ? { "Content-Type": "application/json" } : undefined,
+      const result = await api<unknown>(path, { method, headers: body ? { "Content-Type": "application/json" } : undefined,
         body: body ? JSON.stringify(body) : undefined });
       reload();
       return result;
@@ -37,57 +46,108 @@ function useAction(reload: () => void) {
 export function SandboxIndicator() {
   const source = useResource<Capabilities>("/sandbox/capabilities", 5000);
   const campaigns = useResource<Campaign[]>("/sandbox/campaigns", 2500);
-  const active = campaigns.data?.reduce((count, c) => count + c.targets.filter(t => t.status === "claimed" || t.status === "accepted").length, 0) ?? 0;
+  const targets = campaigns.data?.flatMap(c => c.targets) ?? [];
+  const count = (...states: string[]) => targets.filter(t => states.includes(t.status)).length;
   return <section className="dash-card">
-    <div className="dashboard-heading"><h2>FreJun sandbox</h2><span className="dash-pill">Sandbox mode</span></div>
-    {source.data ? <><div className="metric-grid sandbox-metrics">
-      <div className="metric"><p>Verified destinations</p><strong>{source.data.verified_destinations} / {source.data.max_verified_destinations}</strong></div>
-      <div className="metric"><p>Active call</p><strong>{active} / {source.data.max_concurrent_calls}</strong></div>
-      <div className="metric"><p>Completed</p><strong>{campaigns.data?.flatMap(c => c.targets).filter(t => t.status === "completed").length ?? 0}</strong></div>
-      <div className="metric"><p>Pending</p><strong>{campaigns.data?.flatMap(c => c.targets).filter(t => t.status === "queued").length ?? 0}</strong></div>
-      <div className="metric"><p>Blocked</p><strong>{campaigns.data?.flatMap(c => c.targets).filter(t => t.status === "blocked").length ?? 0}</strong></div>
-      <div className="metric"><p>Failed</p><strong>{campaigns.data?.flatMap(c => c.targets).filter(t => t.status === "failed").length ?? 0}</strong></div>
-    </div><p className="scope-note">Reference number: {source.data.reference_number ?? "Set in server settings"}. Caller ID: {source.data.caller_id ?? "See FreJun console"}. <a href={source.data.console_url} target="_blank" rel="noreferrer">Check sandbox credits in FreJun ↗</a></p></>
-      : <Notice error={source.error} retry={source.reload} />}
+    <div className="dashboard-heading"><h2>FreJun sandbox</h2>
+      <span className="dash-pill" data-status={source.data?.calling_enabled ? "completed" : "blocked"}>
+        {source.data ? source.data.calling_enabled ? "Sandbox calling on" : "Sandbox calling off" : "Sandbox"}</span></div>
+    {source.data && campaigns.data ? <><div className="metric-grid sandbox-metrics">
+      <div className="metric"><p>Eligible contacts</p><strong>{source.data.eligible_destinations} / {source.data.contacts}</strong></div>
+      <div className="metric"><p>Verified numbers (account)</p><strong>{source.data.verified_destinations} / {source.data.max_verified_destinations}</strong></div>
+      <div className="metric"><p>Active call</p><strong>{count("claimed", "accepted")} / {source.data.max_concurrent_calls}</strong></div>
+      <div className="metric"><p>Campaign calls finished</p><strong>{count("completed")}</strong></div>
+      <div className="metric"><p>Queued</p><strong>{count("queued")}</strong></div>
+      <div className="metric"><p>Failed or blocked</p><strong>{count("failed", "blocked")}</strong></div>
+    </div><p className="scope-note">Campaign counts come from saved campaign targets. Whether each call became an AI conversation is shown in <Link href="/dashboard/calls?channel=telephone">Call history</Link>. Reference number: {source.data.reference_number ?? "set in server settings"}. Caller ID: {source.data.caller_id ?? "see FreJun console"}. <a href={source.data.console_url} target="_blank" rel="noreferrer">Check sandbox credits in FreJun ↗</a></p></>
+      : <Notice error={source.error ?? campaigns.error} retry={() => { source.reload(); campaigns.reload(); }} />}
   </section>;
 }
 
 export function SandboxContacts() {
-  const source = useResource<Destination[]>("/sandbox/contacts", 2500);
+  const source = useResource<Destination[]>("/sandbox/contacts", 5000);
   const capabilities = useResource<Capabilities>("/sandbox/capabilities", 5000);
   const { run, error, busy } = useAction(() => { source.reload(); capabilities.reload(); });
+  const canEdit = useActiveOrganization()?.role !== "member";
+  const [query, setQuery] = useState("");
+  const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
+  const caps = capabilities.data;
+  const rows = (source.data ?? []).filter(row => (row.name + " " + row.phone).toLowerCase().includes(query.trim().toLowerCase()));
+
   function add(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const data = new FormData(form);
-    void run("/sandbox/contacts", { phone: data.get("phone"), name: data.get("name") }).then(result => { if (result) form.reset(); });
+    void run("/sandbox/contacts", { phone: data.get("phone"), name: data.get("name") }).then(result => {
+      if (result) { form.reset(); setNotice("Contact saved as unverified. Confirm it after FreJun shows it verified."); }
+    });
   }
+  async function importConfigured() {
+    const result = await run("/sandbox/contacts/import-configured") as { created: boolean } | null;
+    if (result) setNotice(result.created ? "Configured test number added. It starts unverified and without consent."
+      : "The configured test number is already in your contacts.");
+  }
+  async function rename(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (editing && await run(`/sandbox/contacts/${editing.id}`, { name: editing.name }, "PATCH")) setEditing(null);
+  }
+
   return <>
     <section className="dash-card">
-      <div className="dashboard-heading"><h2>Sandbox destinations</h2><span className="dash-pill">{capabilities.data?.verified_destinations ?? 0} / {capabilities.data?.max_verified_destinations ?? "—"} verified</span></div>
-      <p>Verify each number in <a href="https://platform.frejun.ai" target="_blank" rel="noreferrer">FreJun console ↗</a> under <strong>Sandbox → Developers → Verified numbers</strong>. FreJun calls the number and reads a voice OTP. After it shows verified, confirm that observation here. CallPilot cannot perform the OTP step.</p>
-      <p>Confirmation here is an administrator record, not a live provider verification. Recipient consent is a separate requirement.</p>
-      <form className="studio-form" onSubmit={add}><div className="studio-fields">
+      <div className="dashboard-heading"><h2>Sandbox destinations</h2>
+        {caps && <span className="dash-pill">{caps.eligible_destinations} eligible · {caps.verified_destinations} / {caps.max_verified_destinations} verified</span>}</div>
+      <details className="verify-steps"><summary>How to verify a number in FreJun</summary><ol className="event-list">
+        <li>Open the <a href={caps?.console_url ?? "https://platform.frejun.ai"} target="_blank" rel="noreferrer">FreJun console ↗</a> and go to <strong>Sandbox → Developers → Verified numbers</strong>.</li>
+        <li>Add the number. FreJun calls it and reads a voice OTP; enter the code in the console.</li>
+        <li>When FreJun shows the number as verified, choose <strong>Confirm in console</strong> here. This is an administrator record; a completed sandbox call later upgrades it to provider-confirmed.</li>
+        <li>Record the recipient&apos;s consent separately. Verification alone never makes a contact eligible.</li>
+        <li>The sandbox allows five verified numbers per FreJun account. CallPilot cannot read FreJun&apos;s verified list or perform the OTP step.</li>
+      </ol></details>
+      {caps?.configured_destination && caps.configured_destination_imported === false && canEdit &&
+        <div className="callout"><p><strong>Configured test number {caps.configured_destination}</strong> is used in server settings{caps.historical_teler_calls ? ` and received ${caps.historical_teler_calls} earlier Teler sandbox calls` : ""}, but it is not in your contacts.</p>
+          <button className="secondary" disabled={busy} onClick={() => void importConfigured()}>Add configured number</button></div>}
+      {notice && <p className="saved-notice" role="status">{notice}</p>}
+      {error && <p className="dash-error" role="alert">{error}</p>}
+      {canEdit && <form className="studio-form" onSubmit={add}><div className="studio-fields">
         <label>Phone number<input name="phone" type="tel" required placeholder="+919000000001" /></label>
         <label>Name<input name="name" maxLength={100} /></label>
-      </div><button className="secondary" disabled={busy}>Add destination</button></form>
-      <details><summary>Import a small CSV</summary><p>Use columns <code>phone,name</code>. Imported numbers begin unverified and without consent.</p>
-        <label>CSV file<input type="file" accept=".csv,text/csv" disabled={busy} onChange={event => {
-          const file = event.target.files?.[0];
-          if (file) void file.text().then(csv_text => run("/sandbox/contacts/import", { csv_text }));
-          event.target.value = "";
-        }} /></label></details>
-      {error && <p className="dash-error" role="alert">{error}</p>}
-      {source.data?.length ? <div className="table-scroll"><table><thead><tr>{["Destination", "Verification", "Consent", "Do not call", "Actions"].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>
-        {source.data.map(contact => <tr key={contact.id}><td>{contact.name || "Unnamed"}<small className="cell-note">{contact.phone}</small></td>
-          <td><span className="dash-pill" data-status={contact.state}>{contact.state}</span><small className="cell-note">{contact.verification_source === "manual" ? "Confirmed from console by admin" : contact.verification_source === "provider" ? "Confirmed by provider" : contact.provider_rejected ? "Provider rejected; reconfirm in console" : "Voice OTP required"}</small></td>
-          <td>{contact.consent ? "Recorded" : "Missing"}</td><td>{contact.do_not_call ? "Blocked" : "No"}</td>
-          <td><div className="record-actions">
+      </div><div className="record-actions"><button className="primary" disabled={busy}>Add contact</button>
+        <details><summary>Import a small CSV</summary><p className="scope-note">Use columns <code>phone,name</code>. Imported numbers begin unverified and without consent.</p>
+          <label>CSV file<input type="file" accept=".csv,text/csv" disabled={busy} onChange={event => {
+            const file = event.target.files?.[0];
+            if (file) void file.text().then(csv_text => run("/sandbox/contacts/import", { csv_text }));
+            event.target.value = "";
+          }} /></label></details></div></form>}
+      <div className="call-filters"><label>Search contacts<input value={query} onChange={event => setQuery(event.target.value)} placeholder="Name or number" /></label></div>
+      {!source.data ? <Notice error={source.error} retry={source.reload} /> : !source.data.length
+        ? <Notice>No contacts yet. Add a number you have verified in the FreJun console.</Notice>
+        : !rows.length ? <Notice>No contacts match “{query}”.</Notice>
+        : <div className="table-scroll"><table><thead><tr>{["Contact", "Verification", "Consent", "Do not call", "Campaign calls", ...(canEdit ? ["Actions"] : [])].map(h => <th key={h}>{h}</th>)}</tr></thead><tbody>
+        {rows.map(contact => <tr key={contact.id}>
+          <td>{editing?.id === contact.id ? <form className="inline-edit" onSubmit={rename}>
+              <input aria-label="Contact name" autoFocus maxLength={100} value={editing.name} onChange={event => setEditing({ ...editing, name: event.target.value })} />
+              <button className="secondary" disabled={busy}>Save</button><button type="button" className="secondary" onClick={() => setEditing(null)}>Cancel</button></form>
+            : <>{contact.name || "Unnamed"}{contact.configured && <span className="dash-pill tag">Configured</span>}</>}
+            <small className="cell-note">{contact.phone}</small></td>
+          <td><span className="dash-pill" data-status={contact.state}>{contact.state}</span>
+            <small className="cell-note">{contact.provider_rejected ? "FreJun rejected this number; verify it again in the console" : verificationText[contact.verification_source]}{contact.verified_at ? " · " + formatDate(contact.verified_at) : ""}</small></td>
+          <td>{contact.consent ? <>Recorded<small className="cell-note">{contact.consent_at && formatDate(contact.consent_at)}</small></> : "Missing"}</td>
+          <td>{contact.do_not_call ? "Blocked" : "No"}</td>
+          <td>{contact.campaign_calls}{contact.last_call_id && <small className="cell-note"><Link href={`/dashboard/calls/${contact.last_call_id}`}>Latest call</Link></small>}</td>
+          {canEdit && <td><div className="record-actions">
             <button className="secondary" disabled={busy} onClick={() => void run(`/sandbox/contacts/${contact.id}/confirm`, { enabled: contact.verification_source === "unverified" })}>{contact.verification_source === "unverified" ? "Confirm in console" : "Revoke verification"}</button>
             <button className="secondary" disabled={busy} onClick={() => void run(`/sandbox/contacts/${contact.id}/consent`, { enabled: !contact.consent })}>{contact.consent ? "Revoke consent" : "Record consent"}</button>
             <button className="secondary" disabled={busy} onClick={() => void run(`/sandbox/contacts/${contact.id}/do-not-call`, { enabled: !contact.do_not_call })}>{contact.do_not_call ? "Remove DNC" : "Mark DNC"}</button>
-          </div></td></tr>)}
-      </tbody></table></div> : <Notice error={source.error} retry={source.reload}>Add a verified sandbox destination to begin.</Notice>}
+            <button className="secondary" disabled={busy} onClick={() => setEditing({ id: contact.id, name: contact.name })}>Rename</button>
+            {removing === contact.id
+              ? <><button className="danger" disabled={busy} onClick={() => void run(`/sandbox/contacts/${contact.id}`, undefined, "DELETE").then(() => setRemoving(null))}>Confirm delete</button>
+                <button className="secondary" onClick={() => setRemoving(null)}>Keep</button></>
+              : <button className="danger" disabled={busy} onClick={() => setRemoving(contact.id)}>Delete</button>}
+          </div></td>}
+        </tr>)}
+      </tbody></table></div>}
     </section>
   </>;
 }

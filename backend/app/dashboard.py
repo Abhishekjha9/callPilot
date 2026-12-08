@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Date, cast, func, or_, select
+from sqlalchemy import Date, and_, cast, func, not_, or_, select
 
 from .database import now
 from .inference import Inference
@@ -18,6 +18,58 @@ from .security import check_origin
 router = APIRouter(prefix="/api")
 ADMIN = [Depends(dashboard_required)]
 Status = Literal["connecting", "active", "completed", "failed", "interrupted"]
+Channel = Literal["telephone", "browser", "simulated_outbound", "simulated_inbound"]
+Outcome = Literal["ai_conversation", "no_conversation", "failed", "interrupted", "in_progress"]
+
+# A call only counts as a successful AI conversation when it completed and both sides actually spoke: a call that
+# merely connected (or ended before anyone answered the agent) is reported separately.
+TELEPHONE = Call.livekit_room_name.like("callpilot-sip-%")
+SIMULATED = or_(Call.mock_outbound.is_(True), Call.mock_number.is_not(None))
+turns = (select(Transcript.call_id.label("call_id"),
+                func.count().filter(Transcript.speaker == "caller").label("caller_turns"),
+                func.count().filter(Transcript.speaker == "agent").label("agent_turns"))
+         .where(Transcript.is_final.is_(True)).group_by(Transcript.call_id).subquery())
+CALLER_TURNS = func.coalesce(turns.c.caller_turns, 0)
+AGENT_TURNS = func.coalesce(turns.c.agent_turns, 0)
+AI_CONVERSATION = and_(Call.status == "completed", CALLER_TURNS > 0, AGENT_TURNS > 0)
+CHANNELS = {
+    "telephone": TELEPHONE,
+    "browser": and_(not_(TELEPHONE), not_(SIMULATED)),
+    "simulated_outbound": Call.mock_outbound.is_(True),
+    "simulated_inbound": and_(Call.mock_number.is_not(None), Call.mock_outbound.is_(False)),
+}
+OUTCOMES = {
+    "ai_conversation": AI_CONVERSATION,
+    "no_conversation": and_(Call.status == "completed", not_(AI_CONVERSATION)),
+    "failed": Call.status == "failed",
+    "interrupted": Call.status == "interrupted",
+    "in_progress": Call.status.in_(("connecting", "active")),
+}
+
+
+def channel_of(call) -> str:
+    if call.livekit_room_name.startswith("callpilot-sip-"):
+        return "telephone"
+    if call.mock_outbound:
+        return "simulated_outbound"
+    return "simulated_inbound" if call.mock_number else "browser"
+
+
+def provider_of(call) -> str | None:
+    room = call.livekit_room_name
+    if room.startswith("callpilot-sip-voice-teler-"):
+        return "FreJun Teler sandbox"
+    if room.startswith("callpilot-sip-voice-"):
+        return "Vobiz"
+    return "SIP" if room.startswith("callpilot-sip-") else None
+
+
+def outcome_of(call, caller_turns, agent_turns) -> str:
+    if call.status in ("connecting", "active"):
+        return "in_progress"
+    if call.status in ("failed", "interrupted"):
+        return call.status
+    return "ai_conversation" if caller_turns and agent_turns else "no_conversation"
 
 
 @router.get("/dashboard/settings", dependencies=ADMIN)
@@ -63,6 +115,11 @@ class CallRow(BaseModel):
     mock_outbound: bool = False
     sip_outbound: bool = False
     mock_number: str | None = None
+    channel: Channel = "browser"
+    provider: str | None = None
+    outcome: Outcome = "in_progress"
+    caller_turns: int = 0
+    agent_turns: int = 0
     recording_status: str
     recording_consent: str
     recording_stopped_at: datetime | None
@@ -114,6 +171,12 @@ class DayCount(BaseModel):
 class Overview(BaseModel):
     total: int
     completed: int
+    ai_conversations: int
+    connected_without_conversation: int
+    telephone_calls: int
+    browser_calls: int
+    simulated_calls: int
+    success_rate: float | None
     unsuccessful: int
     average_duration_seconds: float
     conversation_seconds: int
@@ -123,9 +186,10 @@ class Overview(BaseModel):
 
 
 def rows():
-    return select(Call, Agent, SummaryJob.status, Recording.storage_path, Recording.unavailable_reason).join(Agent, Agent.id == Call.agent_id).outerjoin(
+    return select(Call, Agent, SummaryJob.status, Recording.storage_path, Recording.unavailable_reason,
+                  CALLER_TURNS, AGENT_TURNS).join(Agent, Agent.id == Call.agent_id).outerjoin(
         SummaryJob, SummaryJob.call_id == Call.id
-    ).outerjoin(Recording, Recording.call_id == Call.id)
+    ).outerjoin(Recording, Recording.call_id == Call.id).outerjoin(turns, turns.c.call_id == Call.id)
 
 
 def file_available(status, storage_path):
@@ -138,8 +202,10 @@ def file_available(status, storage_path):
 
 
 def serialize(row):
-    call, agent, summary_status, storage_path, unavailable_reason = row
+    call, agent, summary_status, storage_path, unavailable_reason, caller_turns, agent_turns = row
     return CallRow(
+        channel=channel_of(call), provider=provider_of(call), outcome=outcome_of(call, caller_turns, agent_turns),
+        caller_turns=caller_turns, agent_turns=agent_turns,
         id=call.id, agent_id=agent.id, agent_name=(call.agent_snapshot or {}).get("name", agent.name),
         agent_description=(call.agent_snapshot or {}).get("description", agent.description),
         started_at=call.started_at, ended_at=call.ended_at, created_at=call.created_at,
@@ -158,6 +224,7 @@ def midnight(day):
 @router.get("/calls", dependencies=ADMIN)
 async def calls(request: Request, q: str = Query("", max_length=120), status: Status | None = None,
                 start: date | None = None, end: date | None = None, agent_id: UUID | None = None,
+                channel: Channel | None = None, outcome: Outcome | None = None,
                 sort: Literal["newest", "oldest", "longest"] = "newest",
                 page: int = Query(1, ge=1, le=100000), page_size: int = Query(20, ge=1, le=100)):
     if start and end and start > end:
@@ -170,6 +237,10 @@ async def calls(request: Request, q: str = Query("", max_length=120), status: St
                            Agent.name.icontains(q, autoescape=True)))
     if status:
         clauses.append(Call.status == status)
+    if channel:
+        clauses.append(CHANNELS[channel])
+    if outcome:
+        clauses.append(OUTCOMES[outcome])
     if start:
         clauses.append(Call.created_at >= midnight(start))
     if end:
@@ -179,7 +250,8 @@ async def calls(request: Request, q: str = Query("", max_length=120), status: St
     order = {"newest": [Call.created_at.desc()], "oldest": [Call.created_at],
              "longest": [Call.duration_seconds.desc(), Call.created_at.desc()]}[sort]
     async with sessions(request)() as db:
-        total = await db.scalar(select(func.count()).select_from(Call).join(Agent, Agent.id == Call.agent_id).where(*clauses))
+        total = await db.scalar(select(func.count()).select_from(Call).join(Agent, Agent.id == Call.agent_id)
+                                .outerjoin(turns, turns.c.call_id == Call.id).where(*clauses))
         result = await db.execute(rows().where(*clauses).order_by(*order, Call.id)
                                   .offset((page - 1) * page_size).limit(page_size))
         return CallPage(items=[serialize(row) for row in result], total=total, page=page, page_size=page_size)
@@ -250,17 +322,23 @@ async def overview(request: Request, days: int = Query(14, ge=1, le=90)) -> Over
     terminal = Call.ended_at.is_not(None) & Call.started_at.is_not(None)
     mine = Call.organization_id == tenant(request)
     async with sessions(request)() as db:
-        total, completed, bad, avg, seconds, today_count = (await db.execute(select(
-            func.count(), func.count().filter(Call.status == "completed"),
-            func.count().filter(Call.status.in_(("failed", "interrupted"))),
+        (total, completed, ai, telephone, browser, simulated, bad, finished, avg, seconds,
+         today_count) = (await db.execute(select(
+            func.count(), func.count().filter(Call.status == "completed"), func.count().filter(AI_CONVERSATION),
+            func.count().filter(CHANNELS["telephone"]), func.count().filter(CHANNELS["browser"]),
+            func.count().filter(SIMULATED), func.count().filter(Call.status.in_(("failed", "interrupted"))),
+            func.count().filter(Call.status.in_(("completed", "failed", "interrupted"))),
             func.avg(Call.duration_seconds).filter(terminal), func.sum(Call.duration_seconds).filter(terminal),
             func.count().filter(Call.created_at >= midnight(today)),
-        ).select_from(Call).where(mine))).one()
+        ).select_from(Call).outerjoin(turns, turns.c.call_id == Call.id).where(mine))).one()
         day = cast(func.timezone("UTC", Call.created_at), Date)
         volume = dict((await db.execute(select(day, func.count()).where(
             mine, Call.created_at >= midnight(first)
         ).group_by(day))).all())
         daily = [DayCount(date=d, calls=volume.get(d, 0)) for d in
                  (first + timedelta(days=i) for i in range(days))]
-        return Overview(total=total, completed=completed, unsuccessful=bad, average_duration_seconds=float(avg or 0),
+        return Overview(total=total, completed=completed, ai_conversations=ai,
+                        connected_without_conversation=completed - ai, telephone_calls=telephone, browser_calls=browser,
+                        simulated_calls=simulated, success_rate=round(ai / finished, 4) if finished else None,
+                        unsuccessful=bad, average_duration_seconds=float(avg or 0),
                         conversation_seconds=seconds or 0, today=today_count, daily=daily, recent=await recent(db, tenant(request)))

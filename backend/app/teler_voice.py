@@ -117,8 +117,8 @@ def telephone_test_config(config):
         configured_limit = DEFAULT_MAX_SECONDS
     max_seconds = min(600, max(30, configured_limit))
     config["max_duration_seconds"] = min(config["max_duration_seconds"], max_seconds)
-    config["greeting"] = (f"Hi, I'm {config['name']}, an AI voice assistant for "
-                          f"{config['organization']}. Is this a good time?")
+    # The saved greeting is used as-is. Only the system-level telephone guidance below is added; it never replaces
+    # the agent's own identity, greeting, instructions, objective or knowledge.
     config["system_prompt"] += (
         " This is a telephone conversation. Speak naturally and concisely, acknowledge that you are a voice assistant, "
         "answer directly, and ask one short question at a time. When the objective is complete or the recipient "

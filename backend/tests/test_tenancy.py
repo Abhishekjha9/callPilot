@@ -47,6 +47,9 @@ class Browser:
     def delete(self, url, **kwargs):
         return self.request("DELETE", url, **kwargs)
 
+    def patch(self, url, **kwargs):
+        return self.request("PATCH", url, **kwargs)
+
 
 def run_db(work):
     async def runner():

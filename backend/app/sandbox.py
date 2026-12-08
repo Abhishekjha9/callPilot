@@ -26,6 +26,10 @@ class DestinationInput(BaseModel):
     name: str = Field(default="", max_length=100)
 
 
+class DestinationUpdate(BaseModel):
+    name: str = Field(default="", max_length=100)
+
+
 class Toggle(BaseModel):
     enabled: bool
 
@@ -44,7 +48,24 @@ class CampaignInput(BaseModel):
     transport: str = "teler"
 
 
-def destination_view(row):
+def mock_available() -> bool:
+    return is_test_environment() or os.getenv("CALLPILOT_SANDBOX_MOCK_MODE") == "1"
+
+
+def configured_destination() -> str | None:
+    """The single test recipient used by the early Teler checkpoint (TELER_TO_NUMBER), if configured and valid."""
+    try:
+        return normalize_e164(os.getenv("TELER_TO_NUMBER", "")) if os.getenv("TELER_TO_NUMBER") else None
+    except ValueError:
+        return None
+
+
+def masked(phone: str) -> str:
+    return phone[:3] + "•" * max(0, len(phone) - 7) + phone[-4:]
+
+
+def destination_view(row, history=None):
+    calls, last_call_id = history or (0, None)
     if row.do_not_call_at or row.provider_rejected_at:
         state = "blocked"
     elif row.verification == "unverified":
@@ -55,7 +76,24 @@ def destination_view(row):
             "verification_source": row.verification, "consent": row.consent_at is not None,
             "do_not_call": row.do_not_call_at is not None,
             "provider_rejected": row.provider_rejected_at is not None,
+            "verified_at": row.verified_at, "consent_at": row.consent_at, "created_at": row.created_at,
+            "configured": row.phone_e164 == configured_destination(),
+            "campaign_calls": calls, "last_call_id": last_call_id,
             "eligible": eligible(row)}
+
+
+async def histories(db, destination_ids):
+    """Campaign calls per destination (only calls actually created, never queued targets), newest last."""
+    if not destination_ids:
+        return {}
+    result = {}
+    for destination_id, call_id in await db.execute(
+            select(SandboxCampaignTarget.destination_id, SandboxCampaignTarget.call_id)
+            .where(SandboxCampaignTarget.destination_id.in_(destination_ids), SandboxCampaignTarget.call_id.is_not(None))
+            .order_by(SandboxCampaignTarget.created_at)):
+        count, _ = result.get(destination_id, (0, None))
+        result[destination_id] = (count + 1, call_id)
+    return result
 
 
 async def contact(db, org, destination_id, lock=False):
@@ -97,12 +135,24 @@ async def campaign_view(db, row):
 
 @router.get("/capabilities")
 async def capabilities(request: Request):
+    org = tenant(request)
+    configured = configured_destination()
     async with request.app.state.sessions() as db:
+        # The five-number limit belongs to the FreJun account, so verified numbers are counted account-wide.
         count = await db.scalar(select(func.count(func.distinct(SandboxDestination.phone_e164))).where(
             SandboxDestination.verification.in_(("manual", "provider")),
             SandboxDestination.provider_rejected_at.is_(None)))
+        mine = list(await db.scalars(select(SandboxDestination).where(SandboxDestination.organization_id == org)))
+        teler_calls = await db.scalar(select(func.count()).select_from(Call).where(
+            Call.organization_id == org, Call.livekit_room_name.like("callpilot-sip-voice-teler-%")))
     return {"mode": "sandbox", "production_enabled": False, "max_verified_destinations": MAX_VERIFIED_DESTINATIONS,
             "verified_destinations": count or 0, "max_concurrent_calls": MAX_CONCURRENT_CALLS,
+            "contacts": len(mine), "eligible_destinations": sum(eligible(row) for row in mine),
+            "configured_destination": masked(configured) if configured else None,
+            "configured_destination_imported": any(row.phone_e164 == configured for row in mine) if configured else None,
+            "historical_teler_calls": teler_calls or 0,
+            "calling_enabled": os.getenv("CALLPILOT_TELER_ENABLED") == "1",
+            "teler_available": org == DEFAULT_ORG_ID, "mock_available": mock_available(),
             "verification_sync": "administrator_console_confirmation", "credit_api_available": False,
             "console_url": CONSOLE_URL, "reference_number": os.getenv("TELER_FROM_NUMBER") or None,
             "caller_id": os.getenv("TELER_SANDBOX_VIRTUAL_NUMBER") or None}
@@ -111,9 +161,10 @@ async def capabilities(request: Request):
 @router.get("/contacts")
 async def contacts(request: Request):
     async with request.app.state.sessions() as db:
-        rows = await db.scalars(select(SandboxDestination).where(SandboxDestination.organization_id == tenant(request))
-                                .order_by(SandboxDestination.created_at, SandboxDestination.id))
-        return [destination_view(row) for row in rows]
+        rows = list(await db.scalars(select(SandboxDestination).where(SandboxDestination.organization_id == tenant(request))
+                                     .order_by(SandboxDestination.created_at, SandboxDestination.id)))
+        history = await histories(db, [row.id for row in rows])
+        return [destination_view(row, history.get(row.id)) for row in rows]
 
 
 @router.post("/contacts", status_code=201, dependencies=[Depends(admin_required)])
@@ -133,6 +184,48 @@ async def add_contact(request: Request, payload: DestinationInput):
         else:
             row.name = payload.name.strip()
         return destination_view(row)
+
+
+@router.post("/contacts/import-configured", dependencies=[Depends(admin_required)])
+async def import_configured(request: Request):
+    """Add the environment's TELER_TO_NUMBER as an unverified contact if it is missing. Never infers consent."""
+    org = tenant(request)
+    number = configured_destination()
+    if not number:
+        raise HTTPException(404, "No valid TELER_TO_NUMBER is configured.")
+    if org != DEFAULT_ORG_ID:
+        raise HTTPException(403, "The configured FreJun test number belongs to the default organization.")
+    async with request.app.state.sessions.begin() as db:
+        await db.execute(text("SELECT pg_advisory_xact_lock(720005)"))
+        row = await db.scalar(select(SandboxDestination).where(
+            SandboxDestination.organization_id == org, SandboxDestination.phone_e164 == number))
+        created = row is None
+        if created:
+            row = SandboxDestination(organization_id=org, phone_e164=number, name="Configured test number")
+            db.add(row)
+            await db.flush()
+        return {"created": created, "contact": destination_view(row)}
+
+
+@router.patch("/contacts/{destination_id}", dependencies=[Depends(admin_required)])
+async def update_contact(request: Request, destination_id: UUID, payload: DestinationUpdate):
+    async with request.app.state.sessions.begin() as db:
+        row = await contact(db, tenant(request), destination_id, lock=True)
+        row.name = payload.name.strip()
+        return destination_view(row)
+
+
+@router.delete("/contacts/{destination_id}", dependencies=[Depends(admin_required)])
+async def delete_contact(request: Request, destination_id: UUID):
+    async with request.app.state.sessions.begin() as db:
+        row = await contact(db, tenant(request), destination_id, lock=True)
+        used = await db.scalar(select(func.count()).select_from(SandboxCampaignTarget).where(
+            SandboxCampaignTarget.destination_id == row.id))
+        if used:
+            # Campaign targets keep their destination for audit; the number can be blocked instead.
+            raise HTTPException(409, "This contact is part of campaign history. Mark it do-not-call instead.")
+        await db.delete(row)
+    return {"deleted": True}
 
 
 @router.post("/contacts/import", status_code=201, dependencies=[Depends(admin_required)])
@@ -210,7 +303,7 @@ async def create_campaign(request: Request, payload: CampaignInput):
     org = tenant(request)
     if payload.transport not in ("teler", "mock"):
         raise HTTPException(422, "Unknown transport.")
-    if payload.transport == "mock" and not (is_test_environment() or os.getenv("CALLPILOT_SANDBOX_MOCK_MODE") == "1"):
+    if payload.transport == "mock" and not mock_available():
         raise HTTPException(403, "Mock sandbox campaigns are available in test mode only.")
     if len(set(payload.destination_ids)) != len(payload.destination_ids):
         raise HTTPException(422, "Select each destination only once.")

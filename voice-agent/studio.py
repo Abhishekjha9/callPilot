@@ -12,6 +12,9 @@ from prompts import GREETING, INSTRUCTIONS
 from toolkit import INSTRUCTIONS as TOOL_INSTRUCTIONS
 
 log = logging.getLogger("callpilot.studio")
+# System-level guard derived from tool configuration, kept out of each agent's editable business instructions.
+SAFETY_WITHOUT_TOOLS = ("You cannot book, change or cancel appointments in this conversation, so never claim that an "
+                        "appointment or any other action was completed.")
 
 
 class Studio:
@@ -56,7 +59,8 @@ class StudioAgent(Agent):
             "For business facts, rely on your configured business facts and relevant excerpts, and identify them as "
             "business-provided information. Do not invent policies, internal phrases, prices, or commitments. "
             "If a requested business fact is missing, say you cannot confirm it. Label general suggestions as suggestions.",
-            *([TOOL_INSTRUCTIONS] if scheduler else []),
+            "If the caller wants to stop, briefly acknowledge it, stop asking questions and say goodbye.",
+            *([TOOL_INSTRUCTIONS] if scheduler else [SAFETY_WITHOUT_TOOLS]),
         ]))
         self.studio = studio
         self.has_knowledge = bool(config.get("knowledge"))

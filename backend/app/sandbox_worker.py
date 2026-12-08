@@ -44,6 +44,11 @@ async def settle(factory, target_id, report):
         if report["state"] == "call.failed" and target.error == "number_not_verified":
             destination = await db.get(SandboxDestination, target.destination_id, with_for_update=True)
             destination.verification, destination.verified_at, destination.provider_rejected_at = "unverified", None, now()
+        elif report["state"] == "call.completed":
+            # The FreJun sandbox only connects verified numbers, so a completed carrier call is provider evidence.
+            destination = await db.get(SandboxDestination, target.destination_id, with_for_update=True)
+            if destination and destination.provider_rejected_at is None and destination.verification != "provider":
+                destination.verification, destination.verified_at = "provider", now()
         if campaign.state == "stopped":
             return
 

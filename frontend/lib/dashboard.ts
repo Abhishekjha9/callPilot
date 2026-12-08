@@ -71,6 +71,11 @@ export type Call = {
   mock_outbound: boolean;
   sip_outbound: boolean;
   mock_number?: string | null;
+  channel: "telephone" | "browser" | "simulated_outbound" | "simulated_inbound";
+  provider: string | null;
+  outcome: "ai_conversation" | "no_conversation" | "failed" | "interrupted" | "in_progress";
+  caller_turns: number;
+  agent_turns: number;
   recording_status: string;
   recording_consent: "granted" | "declined" | "undecided";
   recording_stopped_at: string | null;
@@ -83,7 +88,9 @@ export const RECORDING_MISSING = "Recording unavailable — recovery pending.";
 export const recordingMissing = (call: Pick<Call, "recording_status" | "recording_file_available">) =>
   call.recording_status === "ready" && call.recording_file_available === false;
 export type Overview = {
-  total: number; completed: number; unsuccessful: number; average_duration_seconds: number;
+  total: number; completed: number; ai_conversations: number; connected_without_conversation: number;
+  telephone_calls: number; browser_calls: number; simulated_calls: number; success_rate: number | null;
+  unsuccessful: number; average_duration_seconds: number;
   conversation_seconds: number; today: number; daily: { date: string; calls: number }[]; recent: Call[];
 };
 export type AppSettings = {
@@ -104,7 +111,6 @@ export function label(value: string | null) {
   return value?.replaceAll("_", " ") ?? "Waiting";
 }
 
-/** Every call is either simulated (mock telephony) or a browser test call; nothing dials a real phone network. */
-export function callChannel(call: Pick<Call, "mock_outbound" | "mock_number">) {
-  return call.mock_outbound ? "Simulated outbound" : call.mock_number ? "Simulated inbound" : "Browser test call";
+export function callChannel(call: Pick<Call, "channel" | "provider">) {
+  return call.channel === "telephone" ? call.provider ?? "Telephone" : label(call.channel);
 }
