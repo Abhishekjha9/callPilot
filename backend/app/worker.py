@@ -18,7 +18,8 @@ from .integrations import deliver_due, emit
 from .inference import Inference
 from .tools import expire_holds
 from .outbound import process_outbound
-from .sip_outbound import PREFIX, reconcile_sip
+from .sip_outbound import PREFIX, is_cloud, reconcile_sip
+from .vobiz_voice import reconcile_voice
 from .lifecycle import OPEN, close_call, outbound_metadata
 from .leads import LeadDraft, save_extracted_lead
 from .organizations import record_usage
@@ -233,7 +234,8 @@ async def run():
                 group.create_task(repeat(lambda: deliver_due(factory), 2))
                 group.create_task(repeat(lambda: expire_holds(factory), 15))
                 group.create_task(repeat(lambda: process_outbound(factory), 2))
-                group.create_task(repeat(lambda: reconcile_sip(factory, livekit), 2))
+                group.create_task(repeat(lambda: reconcile_sip(factory, livekit, cloud=is_cloud(settings)), 2))
+                group.create_task(repeat(lambda: reconcile_voice(factory), 3))
                 log.info("Background worker ready")
     finally:
         await engine.dispose()

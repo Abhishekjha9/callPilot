@@ -3,11 +3,13 @@ import logging
 import os
 
 from livekit import api
-from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, SessionConnectOptions, cli, room_io
+from livekit.agents import Agent, AgentServer, AgentSession, JobContext, JobProcess, SessionConnectOptions, cli, room_io
+from livekit.agents import StopResponse
 from livekit.plugins import silero
 
 from config import PIPER_MODEL, validate_livekit
 from backend.app.inference import Inference
+from backend.app.sip_outbound import VOICE_PREFIX
 from history import CallHistory
 from studio import Studio, StudioAgent, voice_path
 from toolkit import Scheduler, ToolSession
@@ -89,6 +91,54 @@ def record_metrics(session: AgentSession, room: str, path: str):
             write("turn_" + event.item.role, {k: v for k, v in report.items() if isinstance(v, (int, float))})
 
 
+class ThreeExchangeAgent(StudioAgent):
+    def __init__(self, studio, config, scheduler):
+        super().__init__(studio, config, scheduler)
+        self.exchanges = 0
+
+    async def on_user_turn_completed(self, turn_ctx, new_message):
+        if self.exchanges >= 3:
+            raise StopResponse()
+        if new_message.text_content:
+            self.exchanges += 1
+            if self.exchanges == 3:
+                turn_ctx.add_message(role="system", content=(
+                    "This is the final exchange. Answer briefly, say goodbye, and ask no follow-up questions."
+                ), created_at=0)
+        await super().on_user_turn_completed(turn_ctx, new_message)
+
+
+class TelerTestAgent(Agent):
+    """The temporary telephone test has no scheduling or model-callable tools."""
+
+    def __init__(self, config):
+        super().__init__(instructions=config["system_prompt"])
+        self.exchanges = 0
+
+    async def on_user_turn_completed(self, turn_ctx, new_message):
+        if self.exchanges >= 3:
+            raise StopResponse()
+        if new_message.text_content:
+            self.exchanges += 1
+            if self.exchanges == 3:
+                turn_ctx.add_message(role="system", content=(
+                    "This is the final reply. Answer in 15 words or fewer, say goodbye, and ask no question."
+                ), created_at=0)
+
+
+PHONE_LLM_FALLBACK = "Sorry, I missed that. I'm here. Please say it again."
+
+
+def recover_phone_llm_error(session, error):
+    if getattr(error, "type", "") != "llm_error" or getattr(error, "recoverable", False):
+        return False
+    try:
+        session.say(PHONE_LLM_FALLBACK, allow_interruptions=True)
+        return True
+    except RuntimeError:
+        return False
+
+
 @server.rtc_session(agent_name="callpilot-alex")
 async def entrypoint(ctx: JobContext):
     await ctx.connect()
@@ -122,23 +172,28 @@ async def entrypoint(ctx: JobContext):
         await ctx.room.local_participant.set_attributes({"callpilot.error": "agent-config"})
         return
 
+    voice_call = ctx.room.name.startswith(VOICE_PREFIX)
+    teler_call = ctx.room.name.startswith(VOICE_PREFIX + "teler-")
     scheduler = None
-    if config.get("tools"):
+    if not teler_call and config.get("tools"):
         tool_session = ToolSession(ctx.room.name)
         if await tool_session.claim():
             scheduler = Scheduler(tool_session)
 
     if inference.mode == "cloud":
-        from providers.cloud import CONNECT_OPTIONS, create_models
+        from providers.cloud import CONNECT_OPTIONS, PHONE_CONNECT_OPTIONS, create_models
 
-        recognizer, model, speech = create_models(inference)
-        options = CONNECT_OPTIONS
+        recognizer, model, speech = create_models(inference, phone_test=teler_call)
+        options = PHONE_CONNECT_OPTIONS if teler_call else CONNECT_OPTIONS
     else:
         from providers.ollama import LLM_CONNECT_OPTIONS, create_llm
 
         recognizer, model = ctx.proc.userdata["stt"], create_llm()
         options = SessionConnectOptions(llm_conn_options=LLM_CONNECT_OPTIONS)
 
+    agent = (TelerTestAgent(config) if teler_call else
+             ThreeExchangeAgent(studio, config, scheduler) if voice_call else
+             StudioAgent(studio, config, scheduler))
     session = AgentSession(
         vad=ctx.proc.userdata["vad"],
         stt=recognizer,
@@ -148,7 +203,7 @@ async def entrypoint(ctx: JobContext):
         turn_handling={
             "turn_detection": "vad",
             "interruption": {"mode": "vad"},
-            "preemptive_generation": {"enabled": not (config["knowledge"] or scheduler)},
+            "preemptive_generation": {"enabled": not (voice_call or config["knowledge"] or scheduler)},
         },
     )
     history.bind(session)
@@ -159,6 +214,9 @@ async def entrypoint(ctx: JobContext):
     @session.on("error")
     def on_error(event):
         if not getattr(event.error, "recoverable", False):
+            if teler_call and recover_phone_llm_error(session, event.error):
+                logger.warning("Telephone LLM response failed; keeping speech recognition active.")
+                return
             logger.error("Voice pipeline error in %s", type(event.error).__name__)
             history.send("ended", status="failed", reason="voice_pipeline_error")
             provider_failed.set()
@@ -173,15 +231,29 @@ async def entrypoint(ctx: JobContext):
             if is_cloud:
                 ctx.shutdown(reason="voice_pipeline_error")
 
-    async def enforce_limit():
-        await asyncio.sleep(config["max_duration_seconds"])
-        history.send("ended", status="completed", reason="max_duration")
+    async def close_conversation(reason):
+        history.send("ended", status="completed", reason=reason)
         try:
             await ctx.api.room.delete_room(api.DeleteRoomRequest(room=ctx.room.name))
         except Exception:
             logger.warning("Could not close the room at the conversation limit.")
             await session.aclose()
-            ctx.shutdown(reason="max_duration")
+            ctx.shutdown(reason=reason)
+
+    exchange_complete = asyncio.Event()
+    if voice_call:
+        @session.on("conversation_item_added")
+        def on_item(event):
+            if agent.exchanges == 3 and event.item.role == "assistant":
+                exchange_complete.set()
+
+    async def enforce_limit():
+        try:
+            await asyncio.wait_for(exchange_complete.wait(), config["max_duration_seconds"])
+        except TimeoutError:
+            await close_conversation("max_duration")
+        else:
+            await close_conversation("exchange_limit")
 
     reporter = asyncio.create_task(report_failure())
     limiter = asyncio.create_task(enforce_limit())
@@ -199,7 +271,7 @@ async def entrypoint(ctx: JobContext):
     ctx.add_shutdown_callback(cleanup)
     await session.start(
         room=ctx.room,
-        agent=StudioAgent(studio, config, scheduler),
+        agent=agent,
         room_options=room_io.RoomOptions(text_input=False, close_on_disconnect=True),
     )
     history.ready = True
