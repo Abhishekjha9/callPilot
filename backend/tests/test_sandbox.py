@@ -241,3 +241,25 @@ class SandboxTests(TenancyBase):
         item = next(c for c in self.client_a.get("/api/sandbox/campaigns").json() if c["id"] == ident)
         self.assertEqual(item["status"], "paused")
         self.assertEqual((item["targets"][0]["status"], item["targets"][0]["attempts"]), ("failed", 1))
+
+    def test_start_calls_teler_gateway_once_when_worker_claims_target(self):
+        destination_id = self.add(1)
+        created = self.client_a.post("/api/sandbox/campaigns", json={
+            "name": "Teler workflow", "agent_id": self.agent,
+            "destination_ids": [destination_id], "transport": "teler",
+        }).raise_for_status().json()
+        with patch("backend.app.sandbox.DEFAULT_ORG_ID", UUID(self.org)), \
+             patch("backend.app.sandbox.require_sandbox_key"), \
+             patch("backend.app.sandbox_worker.require_sandbox_key"), \
+             patch("backend.app.sandbox_worker.is_test_environment", return_value=False), \
+             patch("backend.app.sandbox_worker.gateway", new_callable=AsyncMock,
+                   return_value={"status": "accepted", "call_id": "synthetic-provider-id"}) as gateway:
+            started = self.client_a.post(f"/api/sandbox/campaigns/{created['id']}/start").raise_for_status().json()
+            self.assertEqual(started["status"], "running")
+            self.advance()
+            gateway.assert_awaited_once_with("POST", "/api/internal/teler/start", {
+                "target_id": created["targets"][0]["id"],
+            })
+        saved = next(row for row in self.client_a.get("/api/sandbox/campaigns").json()
+                     if row["id"] == created["id"])
+        self.assertEqual((saved["targets"][0]["status"], saved["targets"][0]["attempts"]), ("accepted", 1))
