@@ -6,17 +6,16 @@ import { createContext, useContext, useEffect, useState, type FormEvent, type Re
 import { API, RECORDING_MISSING, api, callChannel, duration, expectOrganization, formatDate, label, recordingMissing, useResource, type AppSettings, type Call, type Overview } from "../lib/dashboard";
 import { Account, type Organization, type Session } from "./account";
 import type { Agent } from "../lib/studio";
-import { OutboundCampaignPanel } from "./outbound-campaign";
+import { SandboxCampaigns, SandboxIndicator } from "./sandbox-studio";
 import { ToolActivityPanel } from "./appointment-studio";
 
 const ActiveOrganization = createContext<Organization | null>(null);
 export function useActiveOrganization() { return useContext(ActiveOrganization); }
 
 const links = [
-  ["/dashboard", "Dashboard"], ["/dashboard/setup", "Guided setup"], ["/dashboard/calls", "Calls"],
-  ["/dashboard/analytics", "Analytics"], ["/dashboard/agents", "Agents"],
-  ["/dashboard/knowledge", "Knowledge"], ["/dashboard/leads", "Leads"], ["/dashboard/appointments", "Appointments"],
-  ["/dashboard/integrations", "Integrations"], ["/dashboard/settings", "Settings"], ["/dashboard/developer", "Developer / Test"],
+  ["/dashboard", "Dashboard"], ["/dashboard/contacts", "Contacts"], ["/dashboard/campaigns", "Campaigns"],
+  ["/dashboard/agents", "AI Agents"], ["/dashboard/knowledge", "Knowledge Base"],
+  ["/dashboard/calls", "Call History"], ["/dashboard/integrations", "Automations"], ["/dashboard/settings", "Settings"],
 ];
 
 export function DashboardShell({ children }: { children: ReactNode }) {
@@ -115,13 +114,14 @@ export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
   const source = useResource<Overview>("/dashboard/overview?days=" + days, 10000);
   const data = source.data;
   return <>
-    <Heading title={analytics ? "Analytics" : "Dashboard"} description="Call activity and conversation duration across your workspace." />
+    <Heading title={analytics ? "Analytics" : "Dashboard"} description={analytics ? "Conversation activity across your workspace." : "FreJun sandbox campaigns and recent conversations."} />
     {!analytics && organization && organization.role !== "member" && agents.data?.every(agent => agent.archived_at) &&
       <section className="dash-card">
         <h2>Set up your first receptionist</h2>
         <p>Add business details and try a browser call when you’re ready.</p>
         <Link className="primary" href="/dashboard/setup">Start guided setup</Link>
       </section>}
+    {!analytics && <><SandboxIndicator /><SandboxCampaigns agents={agents.data ?? []} /></>}
     {!data ? <Notice error={source.error} retry={source.reload} /> : <>
       <div className="metric-grid">
         {[
@@ -130,7 +130,6 @@ export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
           ["Calls today", data.today],
         ].map(([title, value]) => <div className="dash-card metric" key={title}><p>{title}</p><strong>{value}</strong></div>)}
       </div>
-      {!analytics && <OutboundCampaignPanel agents={agents.data ?? []} />}
       <section className="dash-card">
         <div className="dashboard-heading"><h2>Daily call volume</h2><label>Period <select value={days} onChange={event => setDays(Number(event.target.value))}>
           <option value={7}>Last 7 days</option><option value={14}>Last 14 days</option><option value={30}>Last 30 days</option>
@@ -286,17 +285,13 @@ function SummaryList({ title, items }: { title: string; items: string[] }) {
 export function SettingsPage() {
   const source = useResource<AppSettings>("/dashboard/settings");
   return <>
-    <Heading title="Settings" description="Select Cloud or Local with CALLPILOT_INFERENCE_MODE in the backend environment." />
+    <Heading title="Settings" description="Sandbox calling and workspace preferences." />
+    <section className="dash-card"><h2>Advanced settings</h2><p>SIP, Vobiz, mock modes, local inference and developer diagnostics are available separately.</p><Link href="/dashboard/advanced">Open advanced settings</Link></section>
     {source.data ? <section className="dash-card">
       <dl className="detail-grid">
-        <div><dt>Recording</dt><dd>Off by default, with consent per call</dd></div>
+        <div><dt>Sandbox recording</dt><dd>Disabled for outbound campaigns</dd></div>
         <div><dt>Recording retention</dt><dd>{source.data.recording_retention_days} days</dd></div>
         <div><dt>Maximum recording size</dt><dd>{source.data.maximum_recording_mib} MiB</dd></div>
-        <div><dt>Inference mode</dt><dd>{label(source.data.inference_mode)}</dd></div>
-        {source.data.inference_providers.map(provider => <div key={provider.name}>
-          <dt>{provider.name}</dt><dd>{provider.model} · {provider.configured ? "Configured" : "API key missing"}</dd>
-        </div>)}
-        <div><dt>Summary model</dt><dd>{source.data.summary_model}</dd></div>
         <div><dt>Reporting timezone</dt><dd>{source.data.reporting_timezone}</dd></div>
       </dl>
     </section> : <Notice error={source.error} retry={source.reload} />}

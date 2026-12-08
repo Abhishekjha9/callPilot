@@ -1,5 +1,7 @@
 """Persistent campaigns for synthetic extensions. Only the local mock transport can join a room."""
 from datetime import timedelta
+import csv
+import io
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -17,7 +19,7 @@ from .models import Call, OutboundCampaign, OutboundContact
 from .telephony import Number, adapter, guided_call, simulation_rate
 
 router = APIRouter(prefix="/api/outbound", dependencies=[Depends(member_required)])
-PENDING = ("queued", "retry")
+PENDING = ("queued",)
 ACTIVE = ("waiting", "in_progress")
 RETRY_DELAY = timedelta(seconds=4)
 ROOM_TIMEOUT = timedelta(minutes=6)
@@ -32,7 +34,7 @@ class ContactInput(BaseModel):
 class CampaignInput(BaseModel):
     agent_id: UUID
     mode: Literal["scripted", "voice"] = "scripted"
-    max_attempts: int = Field(2, ge=1, le=4)
+    max_attempts: int = Field(1, ge=1, le=1)
 
 
 class JoinInput(BaseModel):
@@ -69,7 +71,7 @@ async def view(db, org):
     campaign = await db.get(OutboundCampaign, org)
     contacts = list(await db.scalars(contacts_for(org).order_by(OutboundContact.created_at, OutboundContact.id)))
     return {"status": campaign.state if campaign else "draft", "mode": campaign.mode if campaign else "scripted",
-            "agent_id": campaign.agent_id if campaign else None, "max_attempts": campaign.max_attempts if campaign else 2,
+            "agent_id": campaign.agent_id if campaign else None, "max_attempts": campaign.max_attempts if campaign else 1,
             "contacts": [contact_view(contact) for contact in contacts]}
 
 
@@ -96,6 +98,51 @@ async def add_contact(request: Request, payload: ContactInput):
             if row.state == "cancelled" and row.attempts == 0:
                 row.state = "queued"
         return contact_view(row)
+
+
+class ContactImport(BaseModel):
+    csv_text: str = Field(min_length=1, max_length=1_000_000)
+
+
+@router.post("/contacts/import", status_code=201)
+async def import_contacts(request: Request, payload: ContactImport):
+    org = tenant(request)
+    try:
+        reader = csv.DictReader(io.StringIO(payload.csv_text))
+        if not reader.fieldnames or not ({"extension", "phone"} & set(reader.fieldnames)):
+            raise ValueError("CSV must include an extension column for mock campaign contacts.")
+        field = "extension" if "extension" in reader.fieldnames else "phone"
+        rows = []
+        for row in reader:
+            number = (row.get(field) or "").strip()
+            if not number:
+                continue
+            rows.append(ContactInput(extension=number, name=(row.get("name") or "").strip(),
+                                     scenario=(row.get("scenario") or "answer").strip()))
+            if len(rows) > 5000:
+                raise ValueError("A CSV import is limited to 5,000 contacts.")
+        if not rows:
+            raise ValueError("CSV contains no contacts.")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, str(exc)) from None
+    result = []
+    async with sessions(request).begin() as db:
+        await lock_campaign(db, org)
+        for item in rows:
+            existing = await db.scalar(select(OutboundContact).where(
+                OutboundContact.organization_id == org, OutboundContact.extension == item.extension))
+            if existing:
+                if existing.removed_at is not None:
+                    existing.removed_at, existing.name = None, item.name
+                    if existing.state == "cancelled" and existing.attempts == 0:
+                        existing.state = "queued"
+                result.append(existing)
+            else:
+                contact = OutboundContact(organization_id=org, **item.model_dump())
+                db.add(contact)
+                result.append(contact)
+        await db.flush()
+        return {"imported": len(result), "contacts": [contact_view(row) for row in result]}
 
 
 @router.delete("/contacts/{contact_id}")
@@ -148,8 +195,6 @@ async def pause(request: Request):
 def finish_attempt(campaign, contact, call):
     if call.status == "completed":
         contact.state = "completed"
-    elif campaign.state in {"running", "paused"} and contact.attempts < campaign.max_attempts:
-        contact.state, contact.available_at = "retry", now() + RETRY_DELAY
     else:
         contact.state = "failed"
 
@@ -305,3 +350,5 @@ async def process_outbound(factory):
                                        .with_for_update(skip_locked=True))
             if campaign:
                 await tick(db, campaign)
+    from .sandbox_worker import process_sandbox
+    await process_sandbox(factory)

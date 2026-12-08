@@ -27,7 +27,7 @@ class OutboundTests(TenancyBase):
         return client.post("/api/outbound/contacts", json={"extension": extension, "scenario": scenario}).raise_for_status().json()
 
     def start(self, client, agent_id, mode="scripted"):
-        return client.post("/api/outbound/start", json={"agent_id": agent_id, "mode": mode, "max_attempts": 2})
+        return client.post("/api/outbound/start", json={"agent_id": agent_id, "mode": mode, "max_attempts": 1})
 
     def queue(self, client):
         return client.get("/api/outbound").raise_for_status().json()
@@ -38,7 +38,7 @@ class OutboundTests(TenancyBase):
                 await process_outbound(factory)
         run_db(drain)
 
-    def test_fifo_retries_pause_and_idempotency_across_organizations(self):
+    def test_fifo_single_attempt_pause_and_idempotency_across_organizations(self):
         first = self.add(self.a, "4101", "retry_once")["id"]
         self.assertEqual(first, self.add(self.a, "4101")["id"])
         second = self.add(self.a, "4102", "no_answer")["id"]
@@ -55,33 +55,26 @@ class OutboundTests(TenancyBase):
         run_db(race)
         a = self.queue(self.a)["contacts"]
         self.assertEqual([(row["id"], row["status"], row["attempts"]) for row in a],
-                         [(first, "retry", 1), (second, "queued", 0)])
+                         [(first, "failed", 1), (second, "queued", 0)])
         self.assertEqual(self.queue(self.b)["contacts"][0]["attempts"], 1)
         self.a.post("/api/outbound/pause").raise_for_status()
 
-        async def due(factory):
-            async with factory.begin() as db:
-                await db.execute(update(OutboundContact).where(OutboundContact.state == "retry")
-                                 .values(available_at=now()))
-        run_db(due)
         self.advance()
         self.assertEqual(self.queue(self.a)["contacts"][0]["attempts"], 1)
         self.start(self.a, self.agent_a).raise_for_status()
         self.advance()
-        run_db(due)
-        self.advance()
         a = self.queue(self.a)
         self.assertEqual(a["status"], "completed")
         self.assertEqual([(row["status"], row["attempts"]) for row in a["contacts"]],
-                         [("completed", 2), ("failed", 2)])
+                         [("failed", 1), ("failed", 1)])
         call = a["contacts"][0]["call_id"]
         detail = self.a.get("/api/calls/" + call).json()
         self.assertTrue(detail["mock_outbound"])
         self.assertEqual(detail["mock_number"], "4101")
-        self.assertEqual(len(self.a.get("/api/calls/" + call + "/transcript").json()), 3)
+        self.assertEqual(len(self.a.get("/api/calls/" + call + "/transcript").json()), 0)
         self.assertEqual(self.b.get("/api/calls/" + call).status_code, 404)
         self.a.delete("/api/outbound/contacts/" + first).raise_for_status()
-        self.assertEqual(self.add(self.a, "4101")["status"], "completed")
+        self.assertEqual(self.add(self.a, "4101")["status"], "failed")
 
     def test_simulated_workflow_delivery_stays_on_loopback(self):
         self.add(self.a, "4201")
@@ -136,30 +129,18 @@ class OutboundTests(TenancyBase):
         self.advance()
         expired = self.a.get("/api/calls/" + offer["callId"]).json()
         self.assertEqual(expired["disconnect_reason"], "mock_outbound_timeout")
-        self.assertEqual(self.queue(self.a)["contacts"][0]["status"], "retry")
+        self.assertEqual(self.queue(self.a)["contacts"][0]["status"], "failed")
 
-        async def release(factory):
-            async with factory.begin() as db:
-                await db.execute(update(OutboundContact).where(OutboundContact.id == UUID(contact["id"]))
-                                 .values(available_at=now()))
-        run_db(release)
-        self.advance()
-        second = self.a.post(join, json={}).raise_for_status().json()
-        room = jwt.decode(second["participantToken"], options={"verify_signature": False})["video"]["room"]
-        self.a.post(f"/api/internal/calls/{room}/events", headers=SERVICE, json={
-            "kind": "agent_ready", "timestamp": now().isoformat(),
-        }).raise_for_status()
-        with patch.object(MockTelephony, "disconnect", new_callable=AsyncMock) as disconnect:
-            self.a.post("/api/outbound/stop").raise_for_status()
-            self.a.post("/api/outbound/stop").raise_for_status()
-            disconnect.assert_awaited_once_with(room)
+        self.assertEqual(self.a.post(join, json={}).status_code, 409)
+        self.a.post("/api/outbound/stop").raise_for_status()
+        self.a.post("/api/outbound/stop").raise_for_status()
         self.advance()
         rows = {row["id"]: row for row in self.queue(self.a)["contacts"]}
         self.assertEqual(rows[next_contact["id"]]["status"], "cancelled")
-        self.assertEqual(rows[contact["id"]]["attempts"], 2)
-        self.assertEqual(self.a.get("/api/calls/" + second["callId"]).json()["status"], "interrupted")
+        self.assertEqual(rows[contact["id"]]["attempts"], 1)
+        self.assertEqual(self.a.get("/api/calls/" + offer["callId"]).json()["status"], "failed")
 
         async def count(factory):
             async with factory() as db:
                 return await db.scalar(select(func.count()).select_from(Call).where(Call.mock_outbound))
-        self.assertEqual(run_db(count), 2)
+        self.assertEqual(run_db(count), 1)

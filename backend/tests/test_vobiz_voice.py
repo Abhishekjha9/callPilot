@@ -62,7 +62,8 @@ class VobizVoiceTests(TenancyBase):
         self.assertIsNone(other.get("/api/outbound/voice/current").json())
         self.assertEqual(other.post(f"/api/outbound/voice/calls/{call_id}/hangup").status_code, 403)
         with patch.dict("os.environ", {"CALLPILOT_VOBIZ_VOICE_NETWORK_VERIFIED": "0"}):
-            self.assertEqual(self.browser.post("/api/outbound/voice/start", json=self.payload).status_code, 503)
+            self.assertEqual(self.start_call(), call_id)  # legacy SIP flag is irrelevant to direct Voice API
+        self.http.post.assert_awaited_once()
 
     def test_uncertain_origination_does_not_retry_and_blocks_another_call(self):
         self.http.post.side_effect = httpx.ReadTimeout("synthetic")

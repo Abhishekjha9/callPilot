@@ -106,8 +106,8 @@ export function OutboundCampaignPanel({ agents }: { agents: Agent[] }) {
           <option value="scripted">Automatic scripted calls</option>
           <option value="voice">Browser voice and recording</option>
         </select></label>
-        <label>Maximum attempts per contact<input name="max_attempts" type="number" min={1} max={4}
-          required disabled={settingsLocked} defaultValue={campaign.max_attempts} /></label>
+        <label>Attempts per contact<input name="max_attempts" type="number" min={1} max={1}
+          required disabled value={1} readOnly /></label>
       </div>
       <div className="record-actions">
         {campaign.status !== "running" && <button className="primary" type="submit"

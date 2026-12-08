@@ -16,6 +16,11 @@
 .metric { margin: 0; }
 .metric p, .detail-grid dt { color: var(--muted); font-size: 12px; }
 .metric strong { display: block; margin-top: 6px; font-size: clamp(1.1rem, 2.5vw, 1.7rem); font-variant-numeric: tabular-nums; }
+.sandbox-metrics .metric { padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: #1b1e2d; }
+.studio-form label.checkline { display: flex; align-items: center; gap: 9px; padding: 5px 2px; }
+.checkline input { accent-color: #ae93ff; }
+.dash-pill[data-status="verified"] { color: #91edc0; background: #1d3932; }
+.dash-pill[data-status="blocked"] { color: #ffb0be; background: #442736; }
 .dashboard-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .dashboard-heading label { display: flex; align-items: center; gap: 8px; }
 .dash-empty { color: var(--muted); padding: 14px 0; font-size: 14px; }

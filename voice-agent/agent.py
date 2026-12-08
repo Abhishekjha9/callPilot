@@ -94,36 +94,25 @@ def record_metrics(session: AgentSession, room: str, path: str):
 class ThreeExchangeAgent(StudioAgent):
     def __init__(self, studio, config, scheduler):
         super().__init__(studio, config, scheduler)
-        self.exchanges = 0
+        self.ending = False
+        self.on_end = None
+
+    async def finish_requested(self, handle):
+        try:
+            await handle.wait_for_playout()
+            if self.on_end:
+                await self.on_end("caller_requested")
+        except (RuntimeError, asyncio.CancelledError):
+            pass
 
     async def on_user_turn_completed(self, turn_ctx, new_message):
-        if self.exchanges >= 3:
+        text = (new_message.text_content or "").lower()
+        if any(phrase in text for phrase in ("end the call", "hang up", "goodbye", "stop calling")):
+            self.ending = True
+            handle = self.session.say("Of course. Goodbye.", allow_interruptions=False)
+            asyncio.create_task(self.finish_requested(handle))
             raise StopResponse()
-        if new_message.text_content:
-            self.exchanges += 1
-            if self.exchanges == 3:
-                turn_ctx.add_message(role="system", content=(
-                    "This is the final exchange. Answer briefly, say goodbye, and ask no follow-up questions."
-                ), created_at=0)
         await super().on_user_turn_completed(turn_ctx, new_message)
-
-
-class TelerTestAgent(Agent):
-    """The temporary telephone test has no scheduling or model-callable tools."""
-
-    def __init__(self, config):
-        super().__init__(instructions=config["system_prompt"])
-        self.exchanges = 0
-
-    async def on_user_turn_completed(self, turn_ctx, new_message):
-        if self.exchanges >= 3:
-            raise StopResponse()
-        if new_message.text_content:
-            self.exchanges += 1
-            if self.exchanges == 3:
-                turn_ctx.add_message(role="system", content=(
-                    "This is the final reply. Answer in 15 words or fewer, say goodbye, and ask no question."
-                ), created_at=0)
 
 
 PHONE_LLM_FALLBACK = "Sorry, I missed that. I'm here. Please say it again."
@@ -175,7 +164,7 @@ async def entrypoint(ctx: JobContext):
     voice_call = ctx.room.name.startswith(VOICE_PREFIX)
     teler_call = ctx.room.name.startswith(VOICE_PREFIX + "teler-")
     scheduler = None
-    if not teler_call and config.get("tools"):
+    if config.get("tools"):
         tool_session = ToolSession(ctx.room.name)
         if await tool_session.claim():
             scheduler = Scheduler(tool_session)
@@ -191,8 +180,7 @@ async def entrypoint(ctx: JobContext):
         recognizer, model = ctx.proc.userdata["stt"], create_llm()
         options = SessionConnectOptions(llm_conn_options=LLM_CONNECT_OPTIONS)
 
-    agent = (TelerTestAgent(config) if teler_call else
-             ThreeExchangeAgent(studio, config, scheduler) if voice_call else
+    agent = (ThreeExchangeAgent(studio, config, scheduler) if voice_call else
              StudioAgent(studio, config, scheduler))
     session = AgentSession(
         vad=ctx.proc.userdata["vad"],
@@ -240,20 +228,33 @@ async def entrypoint(ctx: JobContext):
             await session.aclose()
             ctx.shutdown(reason=reason)
 
-    exchange_complete = asyncio.Event()
-    if voice_call:
-        @session.on("conversation_item_added")
-        def on_item(event):
-            if agent.exchanges == 3 and event.item.role == "assistant":
-                exchange_complete.set()
+    if isinstance(agent, ThreeExchangeAgent):
+        agent.on_end = close_conversation
+
+    closing = False
+
+    async def end_after_playout(handle):
+        try:
+            await handle.wait_for_playout()
+            await close_conversation("conversation_finished")
+        except (RuntimeError, asyncio.CancelledError):
+            pass
+
+    @session.on("conversation_item_added")
+    def maybe_end_conversation(event):
+        nonlocal closing
+        if not teler_call or getattr(agent, "ending", False) or getattr(event.item, "role", None) != "assistant":
+            return
+        spoken = (getattr(event.item, "text_content", None) or "").lower().strip()
+        if spoken.endswith(("goodbye.", "goodbye!", "goodbye", "take care.", "take care!")):
+            handle = session.current_speech
+            if handle and not closing:
+                closing = True
+                asyncio.create_task(end_after_playout(handle))
 
     async def enforce_limit():
-        try:
-            await asyncio.wait_for(exchange_complete.wait(), config["max_duration_seconds"])
-        except TimeoutError:
-            await close_conversation("max_duration")
-        else:
-            await close_conversation("exchange_limit")
+        await asyncio.sleep(config["max_duration_seconds"])
+        await close_conversation("max_duration")
 
     reporter = asyncio.create_task(report_failure())
     limiter = asyncio.create_task(enforce_limit())

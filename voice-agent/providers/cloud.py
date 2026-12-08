@@ -26,7 +26,8 @@ def create_models(config, *, phone_test=False):
         _strict_tool_schema=False, extra_body=config.groq_reasoning(),
     )
     if phone_test:
-        # The phone agent has no tools. Omit all tool-related request fields.
+        # Telephone business actions use the deterministic Scheduler. Its Groq
+        # request has no function definitions, so omit tool-related fields.
         llm_options["temperature"] = 0.1
     else:
         llm_options["parallel_tool_calls"] = False

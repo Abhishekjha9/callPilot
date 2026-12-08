@@ -221,7 +221,7 @@ class OutboundCampaign(Base):
     agent_id: Mapped[UUID | None]
     state: Mapped[str] = mapped_column(String(12), default="draft")
     mode: Mapped[str] = mapped_column(String(10), default="scripted")
-    max_attempts: Mapped[int] = mapped_column(SmallInteger, default=2)
+    max_attempts: Mapped[int] = mapped_column(SmallInteger, default=1)
 
 
 class OutboundContact(Base):
@@ -249,6 +249,67 @@ class OutboundContact(Base):
     available_at: Mapped[datetime] = mapped_column(default=now)
     created_at: Mapped[datetime] = mapped_column(default=now)
     removed_at: Mapped[datetime | None]
+
+
+class SandboxDestination(Base):
+    """A real destination; verification is an administrator's console observation."""
+    __tablename__ = "sandbox_destinations"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "phone_e164"),
+        CheckConstraint("verification IN ('unverified','manual','provider')", name="ck_sandbox_verification"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
+    phone_e164: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str] = mapped_column(String(100), default="")
+    verification: Mapped[str] = mapped_column(String(12), default="unverified")
+    verified_at: Mapped[datetime | None]
+    consent_at: Mapped[datetime | None]
+    do_not_call_at: Mapped[datetime | None]
+    provider_rejected_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class SandboxCampaign(Base):
+    __tablename__ = "sandbox_campaigns"
+    __table_args__ = (
+        CheckConstraint("state IN ('draft','running','paused','stopped','completed')", name="ck_sandbox_campaign_state"),
+        CheckConstraint("transport IN ('teler','mock')", name="ck_sandbox_campaign_transport"),
+        ForeignKeyConstraint(["organization_id", "agent_id"], ["agents.organization_id", "agents.id"],
+                             name="fk_sandbox_campaign_agent_same_org"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = tenant()
+    name: Mapped[str] = mapped_column(String(100))
+    agent_id: Mapped[UUID]
+    state: Mapped[str] = mapped_column(String(12), default="draft")
+    transport: Mapped[str] = mapped_column(String(8), default="teler")
+    max_duration_seconds: Mapped[int] = mapped_column(Integer, default=120)
+    max_calls: Mapped[int] = mapped_column(SmallInteger, default=5)
+    max_usage_seconds: Mapped[int] = mapped_column(Integer, default=600)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class SandboxCampaignTarget(Base):
+    __tablename__ = "sandbox_campaign_targets"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "destination_id"),
+        Index("ux_sandbox_active_target", "active_slot", unique=True,
+              postgresql_where=text_sql("state IN ('claimed','accepted')")),
+        CheckConstraint("state IN ('queued','claimed','accepted','completed','failed','blocked','cancelled')",
+                        name="ck_sandbox_target_state"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    campaign_id: Mapped[UUID] = mapped_column(ForeignKey("sandbox_campaigns.id"))
+    destination_id: Mapped[UUID] = mapped_column(ForeignKey("sandbox_destinations.id"))
+    state: Mapped[str] = mapped_column(String(12), default="queued")
+    active_slot: Mapped[int] = mapped_column(SmallInteger, default=1)
+    attempt_count: Mapped[int] = mapped_column(SmallInteger, default=0)
+    call_id: Mapped[UUID | None] = mapped_column(ForeignKey("calls.id"))
+    provider_call_id: Mapped[str | None] = mapped_column(String(64))
+    error: Mapped[str | None] = mapped_column(String(240))
+    claimed_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = mapped_column(default=now)
 
 
 class Transcript(Base):
