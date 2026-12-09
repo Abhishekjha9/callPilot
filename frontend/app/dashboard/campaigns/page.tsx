@@ -8,8 +8,8 @@ import { SandboxCampaigns, SandboxIndicator } from "../../../components/sandbox-
 export default function CampaignsPage() {
   const agents = useResource<Agent[]>("/agents");
   return <>
-    <Heading title="Campaigns" description="Create a verified sandbox queue and call one destination at a time." />
-    <SandboxIndicator />
+    <Heading title="Outbound Calls" description="Call one contact or let CallPilot work through your selected contacts." />
     {agents.data ? <SandboxCampaigns agents={agents.data} /> : <Notice error={agents.error} retry={agents.reload} />}
+    <SandboxIndicator />
   </>;
 }

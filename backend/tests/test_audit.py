@@ -43,6 +43,7 @@ class ContactAndCampaignAudit(TenancyBase):
             self.assertFalse(again["created"])
             self.assertEqual(first["contact"]["id"], again["contact"]["id"])
             contact = first["contact"]
+            self.assertEqual(contact["name"], "Personal test number")
             self.assertEqual((contact["verification_source"], contact["consent"], contact["eligible"]),
                              ("unverified", False, False))
             self.assertTrue(contact["configured"])

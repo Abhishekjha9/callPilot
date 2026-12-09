@@ -201,7 +201,7 @@ async def import_configured(request: Request):
             SandboxDestination.organization_id == org, SandboxDestination.phone_e164 == number))
         created = row is None
         if created:
-            row = SandboxDestination(organization_id=org, phone_e164=number, name="Configured test number")
+            row = SandboxDestination(organization_id=org, phone_e164=number, name="Personal test number")
             db.add(row)
             await db.flush()
         return {"created": created, "contact": destination_view(row)}

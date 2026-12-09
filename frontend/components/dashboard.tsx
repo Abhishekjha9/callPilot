@@ -14,7 +14,7 @@ const ActiveOrganization = createContext<Organization | null>(null);
 export function useActiveOrganization() { return useContext(ActiveOrganization); }
 
 const links = [
-  ["/dashboard", "Dashboard"], ["/dashboard/contacts", "Contacts"], ["/dashboard/campaigns", "Campaigns"],
+  ["/dashboard", "Dashboard"], ["/dashboard/contacts", "Contacts"], ["/dashboard/campaigns", "Outbound Calls"],
   ["/dashboard/agents", "AI Agents"], ["/dashboard/knowledge", "Knowledge Base"],
   ["/dashboard/calls", "Call History"], ["/dashboard/integrations", "Automations"], ["/dashboard/settings", "Settings"],
 ];
@@ -93,7 +93,7 @@ export function Heading({ title, description }: { title: string; description: st
 }
 
 export function CallTable({ calls }: { calls: Call[] }) {
-  if (!calls.length) return <Notice>No calls yet. Start a sandbox campaign to see conversations here.</Notice>;
+  if (!calls.length) return <Notice>No calls yet. Start a call to see conversations here.</Notice>;
   return <div className="table-scroll"><table>
     <thead><tr>{["Call ID", "Agent", "Start time", "Duration", "Status", "Recording", "Summary"].map(name => <th key={name} scope="col">{name}</th>)}</tr></thead>
     <tbody>{calls.map(call => <tr key={call.id}>
@@ -127,7 +127,8 @@ export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
   const source = useResource<Overview>("/dashboard/overview?days=" + days, 10000);
   const data = source.data;
   return <>
-    <Heading title={analytics ? "Analytics" : "Dashboard"} description={analytics ? "Conversation activity across your workspace." : "FreJun sandbox campaigns and recent conversations."} />
+    <Heading title={analytics ? "Analytics" : "Dashboard"} description={analytics ? "Conversation activity across your workspace." : "Start an AI phone call and follow its progress."} />
+    {!analytics && <SandboxCampaigns agents={agents.data ?? []} />}
     {!analytics && organization && organization.role !== "member" && agents.data?.every(agent => agent.archived_at) &&
       <section className="dash-card">
         <h2>Set up your first receptionist</h2>
@@ -144,7 +145,7 @@ export function OverviewPage({ analytics = false }: { analytics?: boolean }) {
         ["Calls today", data.today],
       ]).map(([title, value]) => <div className="dash-card metric" key={title}><p>{title}</p><strong>{value}</strong></div>)}
     </div>}
-    {!analytics && <><SandboxIndicator /><SandboxCampaigns agents={agents.data ?? []} /></>}
+    {!analytics && <SandboxIndicator />}
     {data && <>
       <section className="dash-card">
         <div className="dashboard-heading"><h2>Daily call volume</h2><label>Period <select value={days} onChange={event => setDays(Number(event.target.value))}>
