@@ -19,6 +19,18 @@ from providers.cloud import CONNECT_OPTIONS, create_models
 
 
 class InferenceModeTests(TestCase):
+    def test_telephone_uses_compatible_groq_model(self):
+        config = Inference("cloud", deepgram_key="synthetic", groq_key="synthetic",
+                           stt_url="https://api.in.deepgram.com/v1/listen",
+                           tts_url="https://api.in.deepgram.com/v1/speak",
+                           groq_url="https://api.groq.com/openai/v1", stt_model="nova-3",
+                           stt_language="en-US", tts_model="aura-2-andromeda-en", groq_model="openai/gpt-oss-20b")
+        with patch("providers.cloud.openai.LLM") as model, patch.dict(os.environ, {}, clear=True):
+            create_models(config, phone_test=True)
+            self.assertEqual(model.call_args.kwargs["model"], "openai/gpt-oss-120b")
+            create_models(config, phone_test=False)
+            self.assertEqual(model.call_args.kwargs["model"], "openai/gpt-oss-20b")
+
     def test_agent_voice_is_used_only_by_cloud_tts(self):
         config = Inference("cloud", deepgram_key="synthetic", groq_key="synthetic",
                            stt_url="https://api.in.deepgram.com/v1/listen",

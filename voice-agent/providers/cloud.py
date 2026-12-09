@@ -16,12 +16,14 @@ PHONE_CONNECT_OPTIONS = replace(
     llm_conn_options=APIConnectOptions(max_retry=0, retry_interval=0.5, timeout=10),
     max_unrecoverable_errors=3,
 )
+PHONE_GROQ_MODEL = "openai/gpt-oss-120b"  # The 20b model can emit tool calls even when none are supplied.
 
 
 def create_models(config, *, phone_test=False, voice=None):
     config.require_cloud_keys()
     llm_options = dict(
-        model=config.groq_model, base_url=config.groq_url, api_key=config.groq_key,
+        model=PHONE_GROQ_MODEL if phone_test else config.groq_model,
+        base_url=config.groq_url, api_key=config.groq_key,
         max_completion_tokens=384, max_retries=0, timeout=httpx.Timeout(10, connect=4),
         _strict_tool_schema=False, extra_body=config.groq_reasoning(),
     )

@@ -428,4 +428,7 @@ async def media(socket: WebSocket, nonce: str, signature: str):
                 await carrier_hangup(call.id, "AGENT_DONE")
             except httpx.HTTPError:
                 pass
-        await socket.close()
+        try:
+            await socket.close()
+        except WebSocketDisconnect:
+            pass  # The carrier may already have closed its side of the stream.
