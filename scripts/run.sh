@@ -17,6 +17,6 @@ case "${1:-}" in
   teler-agent|vobiz-agent)
     exec .venv/bin/python -m scripts.vobiz_agent ;;
   worker) exec .venv/bin/python -m backend.app.worker ;;
-  frontend) exec pnpm --dir frontend dev ;;
+  frontend) exec pnpm --dir frontend exec next dev --hostname 127.0.0.1 ;;
   *) echo "Usage: bash scripts/run.sh {ollama|backend|agent|cloud-agent|teler-agent|worker|frontend|sip-cloud-check|vobiz-rtc|vobiz-gateway}" >&2; exit 2 ;;
 esac
